@@ -423,7 +423,7 @@ async def create_temp_channels(interaction: discord.Interaction, pavadinimas: st
             category = ch
 
     text_name = slugify_channel_name(clean_title)
-    voice_name = f"🔊 {clean_title}"[:100]
+    voice_name = f"{clean_title}"[:100]
     reason = f"Laikini kanalai (sukūrė {interaction.user})"
 
     try:
