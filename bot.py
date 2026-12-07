@@ -21,6 +21,7 @@ DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 DB_PATH = os.getenv("DB_PATH", "/app/data/moodle_bot.db")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))
 DEFAULT_TEMP_TIMEOUT_MIN = 30
+MAX_TEMP_TIMEOUT_MIN = 14 * 24 * 60  # 14 dienų (20160 min.)
 LOCAL_TZ = ZoneInfo(os.getenv("TZ", "Europe/Vilnius"))
 
 logging.basicConfig(
@@ -49,6 +50,58 @@ def slugify_channel_name(name: str) -> str:
     return cleaned[:90] or "laikinas-kanalas"
 
 
+def parse_duration_minutes(raw: str) -> int | None:
+    """
+    Konvertuoja trukmės tekstą į minutes.
+    Palaiko skaičius (pvz. '60') ir vienetus ('30m', '2h', '3d', '14d', '1d 12h').
+    """
+    text = raw.strip().lower()
+    if not text:
+        return None
+
+    if text.isdigit():
+        return int(text)
+
+    token_pattern = re.compile(
+        r"(\d+(?:[.,]\d+)?)\s*(d\.?|dien\w*|h|val\.?|valand\w*|m|min\.?|minut\w*)"
+    )
+    matches = list(token_pattern.finditer(text))
+    if not matches:
+        return None
+
+    # Patikriname, ar neliko neatpažintų simbolių
+    reconstructed = token_pattern.sub("", text).strip()
+    if reconstructed:
+        return None
+
+    total_minutes = 0.0
+    for match in matches:
+        num = float(match.group(1).replace(",", "."))
+        unit = match.group(2)
+        if unit.startswith("d"):
+            total_minutes += num * 1440
+        elif unit.startswith(("h", "val")):
+            total_minutes += num * 60
+        else:
+            total_minutes += num
+
+    return int(round(total_minutes))
+
+
+def format_duration_lt(minutes: int) -> str:
+    """Suformatuoja minutes į skaitomą lietuvišką trukmę (pvz. '2 d. 4 val.')."""
+    days, rem = divmod(max(1, minutes), 1440)
+    hours, mins = divmod(rem, 60)
+    parts = []
+    if days > 0:
+        parts.append(f"{days} d.")
+    if hours > 0:
+        parts.append(f"{hours} val.")
+    if mins > 0:
+        parts.append(f"{mins} min.")
+    return " ".join(parts)
+
+
 def format_time_remaining(seconds_left: int) -> str:
     """Suformatuoja likusį laiką iki termino trumpam statuso tekstui."""
     seconds_left = max(0, seconds_left)
@@ -61,6 +114,31 @@ def format_time_remaining(seconds_left: int) -> str:
     if hours > 0:
         return f"po {hours} val. {minutes} min." if minutes > 0 else f"po {hours} val."
     return f"po {minutes} min."
+
+
+def build_temp_workspace_embed(
+    title: str,
+    creator_mention: str,
+    voice_channel_id: int,
+    timeout_min: int,
+    extended_by_mention: str | None = None,
+) -> discord.Embed:
+    """Sukuria laikino kanalo informacinę kortelę."""
+    duration_label = format_duration_lt(timeout_min)
+    desc = (
+        f"Sukūrė: {creator_mention}\n"
+        f"Balso kanalas: <#{voice_channel_id}>\n\n"
+        f"Šie kanalai bus automatiškai ištrinti praėjus **{duration_label}** "
+        f"po to, kai balso kanale neliks dalyvių."
+    )
+    if extended_by_mention:
+        desc += f"\n\nTerminą atnaujino: {extended_by_mention}"
+
+    return discord.Embed(
+        title=f"Laikina darbo erdvė: {title}",
+        description=desc,
+        color=discord.Color.blurple(),
+    )
 
 
 def parse_ics_datetime(dt_prop) -> datetime | None:
@@ -427,16 +505,57 @@ async def course_name_autocomplete(
     return [app_commands.Choice(name=row[0][:100], value=row[0][:100]) for row in rows]
 
 
+async def duration_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    """Pasiūlo populiarius arba pagal įvestą skaičių sugeneruotus terminus."""
+    cleaned = current.strip()
+    if cleaned.isdigit() and int(cleaned) > 0:
+        val = int(cleaned)
+        suggestions: list[app_commands.Choice[str]] = []
+        if val <= MAX_TEMP_TIMEOUT_MIN:
+            suggestions.append(app_commands.Choice(name=f"{val} min.", value=f"{val}m"))
+        if val * 60 <= MAX_TEMP_TIMEOUT_MIN:
+            suggestions.append(app_commands.Choice(name=f"{val} val.", value=f"{val}h"))
+        if val * 1440 <= MAX_TEMP_TIMEOUT_MIN:
+            suggestions.append(app_commands.Choice(name=f"{val} d.", value=f"{val}d"))
+        if suggestions:
+            return suggestions
+
+    presets = [
+        ("30 min.", "30m"),
+        ("1 val.", "1h"),
+        ("3 val.", "3h"),
+        ("1 diena", "1d"),
+        ("3 dienos", "3d"),
+        ("7 dienos", "7d"),
+        ("14 dienų (maksimumas)", "14d"),
+    ]
+    return [
+        app_commands.Choice(name=label, value=val)
+        for label, val in presets
+        if not cleaned or cleaned.lower() in label.lower() or cleaned.lower() in val
+    ]
+
+
 @app_commands.command(
     name="prideti",
     description="Sukuria laikinus teksto ir balso kanalus pasirinkta tema ar moduliu",
 )
 @app_commands.describe(
     pavadinimas="Kanalų pavadinimas (automatiškai siūlomi ir Moodle moduliai)",
+    laikas="Neaktyvumo terminas iki ištrynimo (pvz.: 30m, 2h, 3d, 14d; maks. 14 d.)",
 )
-@app_commands.autocomplete(pavadinimas=course_name_autocomplete)
+@app_commands.autocomplete(
+    pavadinimas=course_name_autocomplete,
+    laikas=duration_autocomplete,
+)
 @app_commands.guild_only()
-async def create_temp_channels(interaction: discord.Interaction, pavadinimas: str):
+async def create_temp_channels(
+    interaction: discord.Interaction,
+    pavadinimas: str,
+    laikas: str | None = None,
+):
     if not interaction.guild:
         await interaction.response.send_message(
             "Ši komanda veikia tik Discord serveryje.", ephemeral=True
@@ -450,6 +569,18 @@ async def create_temp_channels(interaction: discord.Interaction, pavadinimas: st
         )
         return
 
+    custom_timeout: int | None = None
+    if laikas is not None and laikas.strip():
+        parsed_min = parse_duration_minutes(laikas)
+        if parsed_min is None or parsed_min < 1 or parsed_min > MAX_TEMP_TIMEOUT_MIN:
+            await interaction.response.send_message(
+                "Neteisingas `laikas` formatas arba viršyta 14 dienų riba.\n"
+                "Naudokite pvz.: `30m`, `2h`, `3d`, `14d` arba skaičių minutėmis (`1`–`20160`).",
+                ephemeral=True,
+            )
+            return
+        custom_timeout = parsed_min
+
     await interaction.response.defer(ephemeral=True)
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -460,7 +591,9 @@ async def create_temp_channels(interaction: discord.Interaction, pavadinimas: st
         ) as cursor:
             cfg = await cursor.fetchone()
 
-    timeout_min = cfg["temp_timeout_minutes"] if cfg else DEFAULT_TEMP_TIMEOUT_MIN
+    default_timeout = cfg["temp_timeout_minutes"] if cfg else DEFAULT_TEMP_TIMEOUT_MIN
+    effective_timeout = custom_timeout if custom_timeout is not None else default_timeout
+
     category = None
     if cfg and cfg["temp_category_id"]:
         ch = interaction.guild.get_channel(cfg["temp_category_id"])
@@ -496,34 +629,11 @@ async def create_temp_channels(interaction: discord.Interaction, pavadinimas: st
         )
         return
 
-    now_ts = int(datetime.now(LOCAL_TZ).timestamp())
-    async with aiosqlite.connect(DB_PATH) as db:
-        await db.execute(
-            """
-            INSERT INTO temp_channels
-            (guild_id, name, text_channel_id, voice_channel_id, created_at, empty_since)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (
-                interaction.guild.id,
-                clean_title[:100],
-                text_channel.id,
-                voice_channel.id,
-                now_ts,
-                now_ts,
-            ),
-        )
-        await db.commit()
-
-    welcome_embed = discord.Embed(
-        title=f"Laikina darbo erdvė: {clean_title}",
-        description=(
-            f"Sukūrė: {interaction.user.mention}\n"
-            f"Balso kanalas: <#{voice_channel.id}>\n\n"
-            f"Šie kanalai bus automatiškai ištrinti praėjus **{timeout_min} min.** "
-            f"po to, kai balso kanale neliks dalyvių."
-        ),
-        color=discord.Color.blurple(),
+    welcome_embed = build_temp_workspace_embed(
+        title=clean_title,
+        creator_mention=interaction.user.mention,
+        voice_channel_id=voice_channel.id,
+        timeout_min=effective_timeout,
     )
     close_view = discord.ui.View(timeout=None)
     close_view.add_item(
@@ -533,14 +643,143 @@ async def create_temp_channels(interaction: discord.Interaction, pavadinimas: st
             custom_id="close_temp_channels",
         )
     )
-    await text_channel.send(embed=welcome_embed, view=close_view)
+    welcome_msg = await text_channel.send(embed=welcome_embed, view=close_view)
 
+    now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO temp_channels
+            (guild_id, name, text_channel_id, voice_channel_id, created_at, empty_since, custom_timeout_minutes, welcome_message_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                interaction.guild.id,
+                clean_title[:100],
+                text_channel.id,
+                voice_channel.id,
+                now_ts,
+                now_ts,
+                custom_timeout,
+                welcome_msg.id,
+            ),
+        )
+        await db.commit()
+
+    duration_label = format_duration_lt(effective_timeout)
     cat_note = f"\n• Kategorija: **{category.name}**" if category else ""
     await interaction.followup.send(
         f"Sukurti laikini kanalai temai **{clean_title}**:{cat_note}\n"
         f"• Teksto kanalas: <#{text_channel.id}>\n"
         f"• Balso kanalas: <#{voice_channel.id}>\n"
-        f"• Automatinis ištrynimas be dalyvių: po **{timeout_min} min.**",
+        f"• Automatinis ištrynimas be dalyvių: po **{duration_label}**",
+        ephemeral=True,
+    )
+
+
+@app_commands.command(
+    name="pratesti",
+    description="Pratęsia laikino kanalo gyvavimo terminą (iki 14 dienų)",
+)
+@app_commands.describe(
+    laikas="Naujas neaktyvumo terminas (pvz.: 2h, 3d, 14d arba minutėmis: 120; maks. 14 d.)",
+    kanalas="Laikinas kanalas (jei nenurodyta, pratęsiamas dabartinis kanalas)",
+)
+@app_commands.autocomplete(laikas=duration_autocomplete)
+@app_commands.guild_only()
+async def extend_temp_channel(
+    interaction: discord.Interaction,
+    laikas: str,
+    kanalas: discord.TextChannel | discord.VoiceChannel | None = None,
+):
+    if not interaction.guild:
+        await interaction.response.send_message(
+            "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+        )
+        return
+
+    new_timeout = parse_duration_minutes(laikas)
+    if new_timeout is None or new_timeout < 1 or new_timeout > MAX_TEMP_TIMEOUT_MIN:
+        await interaction.response.send_message(
+            "Neteisingas `laikas` formatas arba viršyta 14 dienų riba.\n"
+            "Naudokite pvz.: `30m`, `2h`, `3d`, `14d` arba skaičių minutėmis (`1`–`20160`).",
+            ephemeral=True,
+        )
+        return
+
+    target_id = kanalas.id if kanalas is not None else interaction.channel_id
+    if not target_id:
+        await interaction.response.send_message(
+            "Nepavyko nustatyti kanalo.", ephemeral=True
+        )
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT * FROM temp_channels
+            WHERE guild_id = ? AND (text_channel_id = ? OR voice_channel_id = ?)
+            """,
+            (interaction.guild.id, target_id, target_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+
+        if not row:
+            await interaction.response.send_message(
+                "Nurodytas kanalas nėra laikinas arba jau yra uždarytas. "
+                "Vykdykite `/pratesti` laikiname teksto kanale arba pasirinkite jį parametre `kanalas`.",
+                ephemeral=True,
+            )
+            return
+
+        now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+        vc = interaction.guild.get_channel(row["voice_channel_id"])
+        has_humans = isinstance(vc, discord.VoiceChannel) and any(
+            not m.bot for m in vc.members
+        )
+        new_empty_since = None if has_humans else now_ts
+
+        await db.execute(
+            """
+            UPDATE temp_channels
+            SET custom_timeout_minutes = ?, empty_since = ?
+            WHERE id = ?
+            """,
+            (new_timeout, new_empty_since, row["id"]),
+        )
+        await db.commit()
+
+    duration_label = format_duration_lt(new_timeout)
+    tc = interaction.guild.get_channel(row["text_channel_id"])
+
+    if isinstance(tc, discord.TextChannel):
+        # Atnaujiname pradinę kortelę, jei ji išlikusi
+        if row["welcome_message_id"]:
+            try:
+                welcome_msg = await tc.fetch_message(row["welcome_message_id"])
+                updated_embed = build_temp_workspace_embed(
+                    title=row["name"],
+                    creator_mention="sukurtas kanalas",
+                    voice_channel_id=row["voice_channel_id"],
+                    timeout_min=new_timeout,
+                    extended_by_mention=interaction.user.mention,
+                )
+                await welcome_msg.edit(embed=updated_embed)
+            except Exception:
+                pass
+
+        notice_embed = discord.Embed(
+            description=(
+                f"⏳ {interaction.user.mention} atnaujino šių kanalų gyvavimo terminą: "
+                f"jie bus ištrinti praėjus **{duration_label}** po paskutinio dalyvio išėjimo iš balso kanalo."
+            ),
+            color=discord.Color.green(),
+        )
+        await tc.send(embed=notice_embed)
+
+    await interaction.response.send_message(
+        f"Kanalo **{row['name']}** (<#{row['text_channel_id']}>) neaktyvumo terminas atnaujintas į **{duration_label}**.",
         ephemeral=True,
     )
 
@@ -637,8 +876,8 @@ class ConfigGroup(app_commands.Group):
             inline=True,
         )
         embed.add_field(
-            name="Ištrynimo laikas be dalyvių",
-            value=f"**{timeout_val} min.**",
+            name="Numatytasis ištrynimo laikas",
+            value=f"**{format_duration_lt(timeout_val)}**",
             inline=True,
         )
         embed.add_field(
@@ -731,12 +970,12 @@ class ConfigGroup(app_commands.Group):
         description="Nustato, po kiek minučių be dalyvių ištrinti laikinus kanalus",
     )
     @app_commands.describe(
-        minutes="Laikas minutėmis nuo paskutinio dalyvio išėjimo (1–10080 min.)",
+        minutes="Laikas minutėmis nuo paskutinio dalyvio išėjimo (1–20160 min., t. y. iki 14 d.)",
     )
     async def set_timeout(
         self,
         interaction: discord.Interaction,
-        minutes: app_commands.Range[int, 1, 10080],
+        minutes: app_commands.Range[int, 1, MAX_TEMP_TIMEOUT_MIN],
     ):
         if not interaction.guild:
             await interaction.response.send_message(
@@ -789,6 +1028,7 @@ class MoodleBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         self.tree.add_command(MoodleGroup(self))
         self.tree.add_command(create_temp_channels)
+        self.tree.add_command(extend_temp_channel)
         self.tree.add_command(ConfigGroup())
         self._check_lock = asyncio.Lock()
         self._last_status_text: str | None = None
@@ -866,10 +1106,21 @@ class MoodleBot(commands.Bot):
                     text_channel_id INTEGER NOT NULL,
                     voice_channel_id INTEGER NOT NULL,
                     created_at INTEGER NOT NULL,
-                    empty_since INTEGER
+                    empty_since INTEGER,
+                    custom_timeout_minutes INTEGER,
+                    welcome_message_id INTEGER
                 )
                 """
             )
+            for col_def in (
+                "custom_timeout_minutes INTEGER",
+                "welcome_message_id INTEGER",
+            ):
+                try:
+                    await db.execute(f"ALTER TABLE temp_channels ADD COLUMN {col_def}")
+                except aiosqlite.OperationalError:
+                    pass
+
             await db.commit()
 
         await self.tree.sync()
@@ -1091,7 +1342,7 @@ class MoodleBot(commands.Bot):
             db.row_factory = aiosqlite.Row
             async with db.execute(
                 """
-                SELECT tc.*, COALESCE(gc.temp_timeout_minutes, ?) AS timeout_min
+                SELECT tc.*, COALESCE(tc.custom_timeout_minutes, gc.temp_timeout_minutes, ?) AS timeout_min
                 FROM temp_channels tc
                 LEFT JOIN guild_config gc ON tc.guild_id = gc.guild_id
                 """,
