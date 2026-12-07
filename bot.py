@@ -20,6 +20,7 @@ load_dotenv()
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 DB_PATH = os.getenv("DB_PATH", "/app/data/moodle_bot.db")
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))
+DEFAULT_TEMP_TIMEOUT_MIN = 30
 LOCAL_TZ = ZoneInfo(os.getenv("TZ", "Europe/Vilnius"))
 
 logging.basicConfig(
@@ -41,6 +42,13 @@ def parse_days_list(raw: str) -> list[int]:
     return days
 
 
+def slugify_channel_name(name: str) -> str:
+    """Paverčia pavadinimą į tvarkingą Discord teksto kanalo vardą."""
+    cleaned = re.sub(r"[^\w\s-]", "", name.lower(), flags=re.UNICODE)
+    cleaned = re.sub(r"[\s_]+", "-", cleaned).strip("-")
+    return cleaned[:90] or "laikinas-kanalas"
+
+
 def parse_ics_datetime(dt_prop) -> datetime | None:
     """Konvertuoja iCalendar DTSTART/DTEND į lokalų laiko juostos datetime objektą."""
     if not dt_prop:
@@ -50,7 +58,6 @@ def parse_ics_datetime(dt_prop) -> datetime | None:
         if dt.tzinfo is None:
             return dt.replace(tzinfo=LOCAL_TZ)
         return dt.astimezone(LOCAL_TZ)
-    # Jei įvykis visos dienos (be valandų), laikome terminu dienos pabaigą
     return datetime(dt.year, dt.month, dt.day, 23, 59, tzinfo=LOCAL_TZ)
 
 
@@ -86,7 +93,6 @@ async def fetch_and_parse_ics(url: str) -> list[dict]:
         description = str(component.get("description", "")).strip()
         course = extract_course_name(component)
 
-        # Moodle atsiskaitymų terminas dažniausiai yra DTEND (arba lygus DTSTART)
         deadline = parse_ics_datetime(component.get("dtend")) or parse_ics_datetime(
             component.get("dtstart")
         )
@@ -105,6 +111,24 @@ async def fetch_and_parse_ics(url: str) -> list[dict]:
 
     events.sort(key=lambda e: e["deadline"])
     return events
+
+
+async def save_known_courses(guild_id: int, events: list[dict]):
+    """Išsaugo unikalius modulių pavadinimus iš .ics įvykių autocomplete pasiūlymams."""
+    courses = {ev["course"].strip() for ev in events if ev.get("course", "").strip()}
+    if not courses:
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        for course in courses:
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO known_courses (guild_id, course_name)
+                VALUES (?, ?)
+                """,
+                (guild_id, course[:100]),
+            )
+        await db.commit()
 
 
 class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
@@ -139,7 +163,6 @@ class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
 
         await interaction.response.defer(ephemeral=True)
 
-        # Patikriname, ar nuoroda veikia ir grąžina validų .ics
         try:
             events = await fetch_and_parse_ics(url)
         except Exception as exc:
@@ -148,6 +171,9 @@ class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
                 ephemeral=True,
             )
             return
+
+        if interaction.guild_id:
+            await save_known_courses(interaction.guild_id, events)
 
         name = self.feed_name.value.strip()
         if not name:
@@ -179,7 +205,6 @@ class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
             ephemeral=True,
         )
 
-        # Iškart paleidžiame patikrinimą
         await self.bot.check_feeds()
 
 
@@ -300,6 +325,8 @@ class MoodleGroup(app_commands.Group):
         for feed in feeds:
             try:
                 events = await fetch_and_parse_ics(feed["url"])
+                if interaction.guild_id:
+                    await save_known_courses(interaction.guild_id, events)
                 for ev in events:
                     delta = ev["deadline"] - now
                     if 0 <= delta.total_seconds() <= dienos * 86400:
@@ -332,172 +359,174 @@ class MoodleGroup(app_commands.Group):
         await interaction.followup.send(embed=embed, ephemeral=True)
 
 
-class MoodleBot(commands.Bot):
-    def __init__(self):
-        intents = discord.Intents.default()
-        super().__init__(command_prefix="!", intents=intents)
-        self.tree.add_command(MoodleGroup(self))
-        self._check_lock = asyncio.Lock()
+async def course_name_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    """Pasiūlo iš Moodle tvarkaraščių ištrauktus modulių pavadinimus."""
+    if not interaction.guild_id:
+        return []
 
-    async def setup_hook(self):
-        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
-        async with aiosqlite.connect(DB_PATH) as db:
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS feeds (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    guild_id INTEGER NOT NULL,
-                    channel_id INTEGER NOT NULL,
-                    name TEXT NOT NULL,
-                    url TEXT NOT NULL,
-                    alert_days TEXT NOT NULL
-                )
-                """
-            )
-            await db.execute(
-                """
-                CREATE TABLE IF NOT EXISTS sent_notifications (
-                    feed_id INTEGER NOT NULL,
-                    event_uid TEXT NOT NULL,
-                    threshold_days INTEGER NOT NULL,
-                    deadline_ts INTEGER NOT NULL,
-                    PRIMARY KEY (feed_id, event_uid, threshold_days, deadline_ts)
-                )
-                """
-            )
-            await db.commit()
+    query = f"%{current.strip()}%"
+    async with aiosqlite.connect(DB_PATH) as db:
+        async with db.execute(
+            """
+            SELECT course_name FROM known_courses
+            WHERE guild_id = ? AND course_name LIKE ?
+            ORDER BY course_name ASC
+            LIMIT 25
+            """,
+            (interaction.guild_id, query),
+        ) as cursor:
+            rows = await cursor.fetchall()
 
-        await self.tree.sync()
-        self.periodic_check.start()
+    return [app_commands.Choice(name=row[0][:100], value=row[0][:100]) for row in rows]
 
-    async def on_ready(self):
-        logger.info("Prisijungta kaip %s (ID: %s)", self.user, self.user.id)
 
-    @tasks.loop(minutes=CHECK_INTERVAL)
-    async def periodic_check(self):
-        await self.check_feeds()
-
-    @periodic_check.before_loop
-    async def before_periodic_check(self):
-        await self.wait_until_ready()
-
-    async def check_feeds(self):
-        if self._check_lock.locked():
-            return
-
-        async with self._check_lock:
-            async with aiosqlite.connect(DB_PATH) as db:
-                db.row_factory = aiosqlite.Row
-                async with db.execute("SELECT * FROM feeds") as cursor:
-                    feeds = await cursor.fetchall()
-
-                now = datetime.now(LOCAL_TZ)
-
-                for feed in feeds:
-                    channel = self.get_channel(feed["channel_id"])
-                    if channel is None:
-                        try:
-                            channel = await self.fetch_channel(feed["channel_id"])
-                        except Exception:
-                            logger.warning(
-                                "Nepavyko rasti kanalo %s (feed %s)",
-                                feed["channel_id"],
-                                feed["id"],
-                            )
-                            continue
-
-                    thresholds = sorted(
-                        [int(x) for x in feed["alert_days"].split(",") if x.isdigit()],
-                        reverse=True,
-                    )
-                    if not thresholds:
-                        continue
-
-                    try:
-                        events = await fetch_and_parse_ics(feed["url"])
-                    except Exception as exc:
-                        logger.error("Klaida tikrinant feed %s: %s", feed["id"], exc)
-                        continue
-
-                    for ev in events:
-                        seconds_left = (ev["deadline"] - now).total_seconds()
-                        if seconds_left <= 0:
-                            continue
-
-                        days_left_ceil = math.ceil(seconds_left / 86400)
-                        deadline_ts = int(ev["deadline"].timestamp())
-
-                        # Randame visus slenksčius, kuriuos jau pasiekėme (pvz., liko 2 d., o slenksčiai [7, 3, 1] -> pasiekti 7 ir 3)
-                        triggered = [t for t in thresholds if days_left_ceil <= t]
-                        if not triggered:
-                            continue
-
-                        # Siunčiame tik aktualiausią (mažiausią) slenkstį, o didesnius pažymime kaip praleistus
-                        active_threshold = min(triggered)
-
-                        async with db.execute(
-                            """
-                            SELECT 1 FROM sent_notifications
-                            WHERE feed_id = ? AND event_uid = ? AND threshold_days = ? AND deadline_ts = ?
-                            """,
-                            (feed["id"], ev["uid"], active_threshold, deadline_ts),
-                        ) as c:
-                            already_sent = await c.fetchone()
-
-                        if not already_sent:
-                            await self.send_deadline_embed(
-                                channel, feed["name"], ev, active_threshold, days_left_ceil
-                            )
-
-                        # Pažymime visus pasiektus slenksčius, kad nesikartotų
-                        for t in triggered:
-                            await db.execute(
-                                """
-                                INSERT OR IGNORE INTO sent_notifications
-                                (feed_id, event_uid, threshold_days, deadline_ts)
-                                VALUES (?, ?, ?, ?)
-                                """,
-                                (feed["id"], ev["uid"], t, deadline_ts),
-                            )
-                        await db.commit()
-
-    async def send_deadline_embed(
-        self,
-        channel: discord.abc.Messageable,
-        feed_name: str,
-        ev: dict,
-        threshold: int,
-        days_left: int,
-    ):
-        deadline_ts = int(ev["deadline"].timestamp())
-        color = discord.Color.red() if threshold <= 1 else discord.Color.orange()
-
-        embed = discord.Embed(
-            title=f"Artėjantis atsiskaitymas: {ev['summary']}",
-            color=color,
-            timestamp=datetime.now(LOCAL_TZ),
+@app_commands.command(
+    name="prideti",
+    description="Sukuria laikinus teksto ir balso kanalus pasirinkta tema ar moduliu",
+)
+@app_commands.describe(
+    pavadinimas="Kanalų pavadinimas (automatiškai siūlomi ir Moodle moduliai)",
+)
+@app_commands.autocomplete(pavadinimas=course_name_autocomplete)
+@app_commands.guild_only()
+async def create_temp_channels(interaction: discord.Interaction, pavadinimas: str):
+    if not interaction.guild:
+        await interaction.response.send_message(
+            "Ši komanda veikia tik Discord serveryje.", ephemeral=True
         )
-        if ev["course"]:
-            embed.add_field(name="Modulis", value=ev["course"], inline=True)
-        embed.add_field(name="Šaltinis", value=feed_name, inline=True)
-        embed.add_field(
-            name="Terminas",
-            value=f"<t:{deadline_ts}:F> (<t:{deadline_ts}:R>)",
-            inline=False,
+        return
+
+    clean_title = pavadinimas.strip()
+    if not clean_title:
+        await interaction.response.send_message(
+            "Nurodykite netuščią kanalų pavadinimą.", ephemeral=True
         )
+        return
 
-        if ev["description"]:
-            clean_desc = ev["description"][:400]
-            if len(ev["description"]) > 400:
-                clean_desc += "..."
-            embed.add_field(name="Aprašymas", value=clean_desc, inline=False)
+    await interaction.response.defer(ephemeral=True)
 
-        embed.set_footer(text=f"Priminimo riba: {threshold} d. (liko ~{days_left} d.)")
-        await channel.send(embed=embed)
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            "SELECT * FROM guild_config WHERE guild_id = ?",
+            (interaction.guild.id,),
+        ) as cursor:
+            cfg = await cursor.fetchone()
+
+    timeout_min = cfg["temp_timeout_minutes"] if cfg else DEFAULT_TEMP_TIMEOUT_MIN
+    category = None
+    if cfg and cfg["temp_category_id"]:
+        ch = interaction.guild.get_channel(cfg["temp_category_id"])
+        if isinstance(ch, discord.CategoryChannel):
+            category = ch
+
+    text_name = slugify_channel_name(clean_title)
+    voice_name = f"🔊 {clean_title}"[:100]
+    reason = f"Laikini kanalai (sukūrė {interaction.user})"
+
+    try:
+        text_channel = await interaction.guild.create_text_channel(
+            name=text_name,
+            category=category,
+            topic=f"Laikinas pokalbių kanalas: {clean_title}",
+            reason=reason,
+        )
+        voice_channel = await interaction.guild.create_voice_channel(
+            name=voice_name,
+            category=category,
+            reason=reason,
+        )
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "Neturiu teisės kurti kanalų. Suteikite botui **Manage Channels** teisę serverio nustatymuose.",
+            ephemeral=True,
+        )
+        return
+    except Exception as exc:
+        await interaction.followup.send(
+            f"Nepavyko sukurti kanalų: `{exc}`",
+            ephemeral=True,
+        )
+        return
+
+    now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            """
+            INSERT INTO temp_channels
+            (guild_id, name, text_channel_id, voice_channel_id, created_at, empty_since)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (
+                interaction.guild.id,
+                clean_title[:100],
+                text_channel.id,
+                voice_channel.id,
+                now_ts,
+                now_ts,
+            ),
+        )
+        await db.commit()
+
+    # Pradinė žinutė sukurtame teksto kanale su greito uždarymo mygtuku
+    welcome_embed = discord.Embed(
+        title=f"Laikina darbo erdvė: {clean_title}",
+        description=(
+            f"Sukūrė: {interaction.user.mention}\n"
+            f"Balso kanalas: <#{voice_channel.id}>\n\n"
+            f"Šie kanalai bus automatiškai ištrinti praėjus **{timeout_min} min.** "
+            f"po to, kai balso kanale neliks dalyvių."
+        ),
+        color=discord.Color.blurple(),
+    )
+    close_view = discord.ui.View(timeout=None)
+    close_view.add_item(
+        discord.ui.Button(
+            label="Uždaryti kanalus dabar",
+            style=discord.ButtonStyle.danger,
+            custom_id="close_temp_channels",
+        )
+    )
+    await text_channel.send(embed=welcome_embed, view=close_view)
+
+    await interaction.followup.send(
+        f"Sukurti laikini kanalai temai **{clean_title}**:\n"
+        f"• Teksto kanalas: <#{text_channel.id}>\n"
+        f"• Balso kanalas: <#{voice_channel.id}>\n"
+        f"• Automatinis ištrynimas be dalyvių: po **{timeout_min} min.**",
+        ephemeral=True,
+    )
 
 
-if __name__ == "__main__":
-    if not DISCORD_TOKEN:
-        raise RuntimeError("Nenurodytas DISCORD_TOKEN aplinkos kintamasis.")
-    bot = MoodleBot()
-    bot.run(DISCORD_TOKEN)
+@app_commands.command(
+    name="config",
+    description="Peržiūri arba keičia laikinų kanalų nustatymus",
+)
+@app_commands.describe(
+    laikas_min="Po kiek minučių be dalyvių ištrinti laikinus kanalus (1–10080 min.)",
+    kategorija="Kategorija, kurioje kurti laikinus kanalus",
+    be_kategorijos="Jei True, laikini kanalai bus kuriami be kategorijos",
+)
+@app_commands.guild_only()
+async def configure_bot(
+    interaction: discord.Interaction,
+    laikas_min: app_commands.Range[int, 1, 10080] | None = None,
+    kategorija: discord.CategoryChannel | None = None,
+    be_kategorijos: bool = False,
+):
+    if not interaction.guild:
+        await interaction.response.send_message(
+            "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+        )
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        await db.execute(
+            """
+            INSERT OR IGNORE INTO guild_config (guild_id, temp_timeout_minutes, temp_category_id)
+            VALUES (?, ?, NULL)
+            """,
+            (interaction.guild.id, DEFAULT_TEMP_TIMEOUT
