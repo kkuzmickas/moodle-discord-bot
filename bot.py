@@ -470,7 +470,6 @@ async def create_temp_channels(interaction: discord.Interaction, pavadinimas: st
         )
         await db.commit()
 
-    # Pradinė žinutė sukurtame teksto kanale su greito uždarymo mygtuku
     welcome_embed = discord.Embed(
         title=f"Laikina darbo erdvė: {clean_title}",
         description=(
@@ -491,102 +490,158 @@ async def create_temp_channels(interaction: discord.Interaction, pavadinimas: st
     )
     await text_channel.send(embed=welcome_embed, view=close_view)
 
+    cat_note = f"\n• Kategorija: **{category.name}**" if category else ""
     await interaction.followup.send(
-        f"Sukurti laikini kanalai temai **{clean_title}**:\n"
+        f"Sukurti laikini kanalai temai **{clean_title}**:{cat_note}\n"
         f"• Teksto kanalas: <#{text_channel.id}>\n"
         f"• Balso kanalas: <#{voice_channel.id}>\n"
         f"• Automatinis ištrynimas be dalyvių: po **{timeout_min} min.**",
         ephemeral=True,
     )
 
-@app_commands.command(
-    name="config",
-    description="Peržiūri arba keičia laikinų kanalų nustatymus",
-)
-@app_commands.describe(
-    laikas_min="Po kiek minučių be dalyvių ištrinti laikinus kanalus (1–10080 min.)",
-    kategorija="Kategorija, kurioje kurti laikinus kanalus",
-    be_kategorijos="Jei True, laikini kanalai bus kuriami be kategorijos",
-)
-@app_commands.guild_only()
-async def configure_bot(
-    interaction: discord.Interaction,
-    laikas_min: app_commands.Range[int, 1, 10080] | None = None,
-    kategorija: discord.CategoryChannel | None = None,
-    be_kategorijos: bool = False,
-):
-    if not interaction.guild:
-        await interaction.response.send_message(
-            "Ši komanda veikia tik Discord serveryje.", ephemeral=True
-        )
-        return
 
-    async with aiosqlite.connect(DB_PATH) as db:
+class ConfigGroup(app_commands.Group):
+    def __init__(self):
+        super().__init__(
+            name="config",
+            description="Laikinų kanalų nustatymų valdymas",
+            guild_only=True,
+        )
+
+    async def _build_status_embed(
+        self, db: aiosqlite.Connection, guild: discord.Guild
+    ) -> discord.Embed:
         db.row_factory = aiosqlite.Row
-        await db.execute(
-            """
-            INSERT OR IGNORE INTO guild_config (guild_id, temp_timeout_minutes, temp_category_id)
-            VALUES (?, ?, NULL)
-            """,
-            (interaction.guild.id, DEFAULT_TEMP_TIMEOUT_MIN),
-        )
-
-        if laikas_min is not None:
-            await db.execute(
-                "UPDATE guild_config SET temp_timeout_minutes = ? WHERE guild_id = ?",
-                (laikas_min, interaction.guild.id),
-            )
-
-        if be_kategorijos:
-            await db.execute(
-                "UPDATE guild_config SET temp_category_id = NULL WHERE guild_id = ?",
-                (interaction.guild.id,),
-            )
-        elif kategorija is not None:
-            await db.execute(
-                "UPDATE guild_config SET temp_category_id = ? WHERE guild_id = ?",
-                (kategorija.id, interaction.guild.id),
-            )
-
-        await db.commit()
-
         async with db.execute(
             "SELECT * FROM guild_config WHERE guild_id = ?",
-            (interaction.guild.id,),
+            (guild.id,),
         ) as cursor:
             cfg = await cursor.fetchone()
 
         async with db.execute(
             "SELECT COUNT(*) AS cnt FROM temp_channels WHERE guild_id = ?",
-            (interaction.guild.id,),
+            (guild.id,),
         ) as cursor:
             active_cnt = (await cursor.fetchone())["cnt"]
 
-    cat_display = "Nenustatyta (serverio viršuje)"
-    if cfg and cfg["temp_category_id"]:
-        cat_obj = interaction.guild.get_channel(cfg["temp_category_id"])
-        cat_display = cat_obj.name if cat_obj else f"ID `{cfg['temp_category_id']}` (nerasta)"
+        cat_display = "Nenustatyta (serverio viršuje)"
+        if cfg and cfg["temp_category_id"]:
+            cat_obj = guild.get_channel(cfg["temp_category_id"])
+            cat_display = (
+                cat_obj.name if cat_obj else f"ID `{cfg['temp_category_id']}` (nerasta)"
+            )
 
-    embed = discord.Embed(
-        title="Laikinų kanalų konfigūracija",
-        color=discord.Color.teal(),
+        timeout_val = cfg["temp_timeout_minutes"] if cfg else DEFAULT_TEMP_TIMEOUT_MIN
+
+        embed = discord.Embed(
+            title="Laikinų kanalų konfigūracija",
+            color=discord.Color.teal(),
+        )
+        embed.add_field(
+            name="Kategorija",
+            value=cat_display,
+            inline=True,
+        )
+        embed.add_field(
+            name="Ištrynimo laikas be dalyvių",
+            value=f"**{timeout_val} min.**",
+            inline=True,
+        )
+        embed.add_field(
+            name="Aktyvių laikinų porų",
+            value=str(active_cnt),
+            inline=False,
+        )
+        return embed
+
+    @app_commands.command(
+        name="kategorija",
+        description="Nustato kategoriją, kurioje atsiras nauji laikini kanalai",
     )
-    embed.add_field(
-        name="Ištrynimo laikas be dalyvių",
-        value=f"**{cfg['temp_timeout_minutes']} min.**",
-        inline=True,
+    @app_commands.describe(
+        kategorija="Pasirinkite kategoriją (palikite tuščią, jei norite kurti be kategorijos)",
     )
-    embed.add_field(
-        name="Numatytoji kategorija",
-        value=cat_display,
-        inline=True,
+    async def set_category(
+        self,
+        interaction: discord.Interaction,
+        kategorija: discord.CategoryChannel | None = None,
+    ):
+        if not interaction.guild:
+            await interaction.response.send_message(
+                "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+            )
+            return
+
+        category_id = kategorija.id if kategorija is not None else None
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                INSERT INTO guild_config (guild_id, temp_timeout_minutes, temp_category_id)
+                VALUES (?, ?, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET temp_category_id = excluded.temp_category_id
+                """,
+                (interaction.guild.id, DEFAULT_TEMP_TIMEOUT_MIN, category_id),
+            )
+            await db.commit()
+            embed = await self._build_status_embed(db, interaction.guild)
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(
+        name="laikas",
+        description="Nustato, po kiek minučių be dalyvių ištrinti laikinus kanalus",
     )
-    embed.add_field(
-        name="Šiuo metu aktyvių laikinų porų",
-        value=str(active_cnt),
-        inline=False,
+    @app_commands.describe(
+        minutes="Laikas minutėmis nuo paskutinio dalyvio išėjimo (1–10080 min.)",
     )
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    async def set_timeout(
+        self,
+        interaction: discord.Interaction,
+        minutes: app_commands.Range[int, 1, 10080],
+    ):
+        if not interaction.guild:
+            await interaction.response.send_message(
+                "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+            )
+            return
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                INSERT INTO guild_config (guild_id, temp_timeout_minutes, temp_category_id)
+                VALUES (?, ?, NULL)
+                ON CONFLICT(guild_id) DO UPDATE SET temp_timeout_minutes = excluded.temp_timeout_minutes
+                """,
+                (interaction.guild.id, minutes),
+            )
+            await db.commit()
+            embed = await self._build_status_embed(db, interaction.guild)
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(
+        name="perziura",
+        description="Parodo dabartinius laikinų kanalų nustatymus",
+    )
+    async def view_config(self, interaction: discord.Interaction):
+        if not interaction.guild:
+            await interaction.response.send_message(
+                "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+            )
+            return
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO guild_config (guild_id, temp_timeout_minutes, temp_category_id)
+                VALUES (?, ?, NULL)
+                """,
+                (interaction.guild.id, DEFAULT_TEMP_TIMEOUT_MIN),
+            )
+            await db.commit()
+            embed = await self._build_status_embed(db, interaction.guild)
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 class MoodleBot(commands.Bot):
@@ -595,7 +650,7 @@ class MoodleBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         self.tree.add_command(MoodleGroup(self))
         self.tree.add_command(create_temp_channels)
-        self.tree.add_command(configure_bot)
+        self.tree.add_command(ConfigGroup())
         self._check_lock = asyncio.Lock()
 
     async def setup_hook(self):
@@ -673,7 +728,7 @@ class MoodleBot(commands.Bot):
             msg = (
                 "Nepavyko atpažinti pasirinkto kanalo arba kategorijos. Įsitikinkite, kad:\n"
                 "• Komandą vykdote serveryje, o ne DM;\n"
-                "• Botas turi teisę **View Channel** šiame kanale."
+                "• Botas turi teisę **View Channel** šiame kanale arba kategorijoje."
             )
         else:
             logger.exception("Komandos klaida:", exc_info=error)
