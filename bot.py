@@ -499,7 +499,6 @@ async def create_temp_channels(interaction: discord.Interaction, pavadinimas: st
         ephemeral=True,
     )
 
-
 @app_commands.command(
     name="config",
     description="Peržiūri arba keičia laikinų kanalų nustatymus",
@@ -529,4 +528,474 @@ async def configure_bot(
             INSERT OR IGNORE INTO guild_config (guild_id, temp_timeout_minutes, temp_category_id)
             VALUES (?, ?, NULL)
             """,
-            (interaction.guild.id, DEFAULT_TEMP_TIMEOUT
+            (interaction.guild.id, DEFAULT_TEMP_TIMEOUT_MIN),
+        )
+
+        if laikas_min is not None:
+            await db.execute(
+                "UPDATE guild_config SET temp_timeout_minutes = ? WHERE guild_id = ?",
+                (laikas_min, interaction.guild.id),
+            )
+
+        if be_kategorijos:
+            await db.execute(
+                "UPDATE guild_config SET temp_category_id = NULL WHERE guild_id = ?",
+                (interaction.guild.id,),
+            )
+        elif kategorija is not None:
+            await db.execute(
+                "UPDATE guild_config SET temp_category_id = ? WHERE guild_id = ?",
+                (kategorija.id, interaction.guild.id),
+            )
+
+        await db.commit()
+
+        async with db.execute(
+            "SELECT * FROM guild_config WHERE guild_id = ?",
+            (interaction.guild.id,),
+        ) as cursor:
+            cfg = await cursor.fetchone()
+
+        async with db.execute(
+            "SELECT COUNT(*) AS cnt FROM temp_channels WHERE guild_id = ?",
+            (interaction.guild.id,),
+        ) as cursor:
+            active_cnt = (await cursor.fetchone())["cnt"]
+
+    cat_display = "Nenustatyta (serverio viršuje)"
+    if cfg and cfg["temp_category_id"]:
+        cat_obj = interaction.guild.get_channel(cfg["temp_category_id"])
+        cat_display = cat_obj.name if cat_obj else f"ID `{cfg['temp_category_id']}` (nerasta)"
+
+    embed = discord.Embed(
+        title="Laikinų kanalų konfigūracija",
+        color=discord.Color.teal(),
+    )
+    embed.add_field(
+        name="Ištrynimo laikas be dalyvių",
+        value=f"**{cfg['temp_timeout_minutes']} min.**",
+        inline=True,
+    )
+    embed.add_field(
+        name="Numatytoji kategorija",
+        value=cat_display,
+        inline=True,
+    )
+    embed.add_field(
+        name="Šiuo metu aktyvių laikinų porų",
+        value=str(active_cnt),
+        inline=False,
+    )
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+class MoodleBot(commands.Bot):
+    def __init__(self):
+        intents = discord.Intents.default()
+        super().__init__(command_prefix="!", intents=intents)
+        self.tree.add_command(MoodleGroup(self))
+        self.tree.add_command(create_temp_channels)
+        self.tree.add_command(configure_bot)
+        self._check_lock = asyncio.Lock()
+
+    async def setup_hook(self):
+        os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS feeds (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    channel_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    url TEXT NOT NULL,
+                    alert_days TEXT NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS sent_notifications (
+                    feed_id INTEGER NOT NULL,
+                    event_uid TEXT NOT NULL,
+                    threshold_days INTEGER NOT NULL,
+                    deadline_ts INTEGER NOT NULL,
+                    PRIMARY KEY (feed_id, event_uid, threshold_days, deadline_ts)
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS known_courses (
+                    guild_id INTEGER NOT NULL,
+                    course_name TEXT NOT NULL,
+                    PRIMARY KEY (guild_id, course_name)
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS guild_config (
+                    guild_id INTEGER PRIMARY KEY,
+                    temp_timeout_minutes INTEGER NOT NULL DEFAULT 30,
+                    temp_category_id INTEGER
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS temp_channels (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id INTEGER NOT NULL,
+                    name TEXT NOT NULL,
+                    text_channel_id INTEGER NOT NULL,
+                    voice_channel_id INTEGER NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    empty_since INTEGER
+                )
+                """
+            )
+            await db.commit()
+
+        await self.tree.sync()
+        self.periodic_check.start()
+        self.cleanup_temp_channels.start()
+
+    async def on_ready(self):
+        logger.info("Prisijungta kaip %s (ID: %s)", self.user, self.user.id)
+        self.tree.on_error = self.on_app_command_error
+        await self.reconcile_temp_channels_on_startup()
+
+    async def on_app_command_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError
+    ):
+        if isinstance(error, app_commands.TransformerError):
+            msg = (
+                "Nepavyko atpažinti pasirinkto kanalo arba kategorijos. Įsitikinkite, kad:\n"
+                "• Komandą vykdote serveryje, o ne DM;\n"
+                "• Botas turi teisę **View Channel** šiame kanale."
+            )
+        else:
+            logger.exception("Komandos klaida:", exc_info=error)
+            msg = f"Įvyko klaida vykdant komandą: `{error}`"
+
+        if interaction.response.is_done():
+            await interaction.followup.send(msg, ephemeral=True)
+        else:
+            await interaction.response.send_message(msg, ephemeral=True)
+
+    async def on_interaction(self, interaction: discord.Interaction):
+        """Apdoroja mygtuko 'Uždaryti kanalus dabar' paspaudimą."""
+        if (
+            interaction.type == discord.InteractionType.component
+            and (interaction.data or {}).get("custom_id") == "close_temp_channels"
+            and interaction.guild
+            and interaction.channel_id
+        ):
+            async with aiosqlite.connect(DB_PATH) as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    "SELECT * FROM temp_channels WHERE text_channel_id = ?",
+                    (interaction.channel_id,),
+                ) as cursor:
+                    row = await cursor.fetchone()
+
+                if not row:
+                    await interaction.response.send_message(
+                        "Šis kanalas jau pažymėtas kaip uždarytas.", ephemeral=True
+                    )
+                    return
+
+                await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
+                await db.commit()
+
+            await interaction.response.send_message(
+                "Kanalai uždaromi...", ephemeral=True
+            )
+            await self.delete_channel_pair(
+                interaction.guild,
+                row["text_channel_id"],
+                row["voice_channel_id"],
+                reason=f"Rankiniu būdu uždarė {interaction.user}",
+            )
+
+    async def reconcile_temp_channels_on_startup(self):
+        """Po boto perkrovimo sutikrina esamus laikinus balso kanalus su dalyviais."""
+        now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute("SELECT * FROM temp_channels") as cursor:
+                rows = await cursor.fetchall()
+
+            for row in rows:
+                guild = self.get_guild(row["guild_id"])
+                if not guild:
+                    continue
+                vc = guild.get_channel(row["voice_channel_id"])
+                if not isinstance(vc, discord.VoiceChannel):
+                    await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
+                    continue
+
+                human_count = sum(1 for m in vc.members if not m.bot)
+                if human_count > 0:
+                    await db.execute(
+                        "UPDATE temp_channels SET empty_since = NULL WHERE id = ?",
+                        (row["id"],),
+                    )
+                elif row["empty_since"] is None:
+                    await db.execute(
+                        "UPDATE temp_channels SET empty_since = ? WHERE id = ?",
+                        (now_ts, row["id"]),
+                    )
+            await db.commit()
+
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ):
+        """Atnaujina tuščio kanalo laikmatį dalyviams prisijungus arba išėjus."""
+        if member.bot or before.channel == after.channel:
+            return
+
+        affected_channels = [ch for ch in (before.channel, after.channel) if ch is not None]
+        now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            for vc in affected_channels:
+                human_count = sum(1 for m in vc.members if not m.bot)
+                if human_count > 0:
+                    await db.execute(
+                        "UPDATE temp_channels SET empty_since = NULL WHERE voice_channel_id = ?",
+                        (vc.id,),
+                    )
+                else:
+                    await db.execute(
+                        """
+                        UPDATE temp_channels
+                        SET empty_since = COALESCE(empty_since, ?)
+                        WHERE voice_channel_id = ?
+                        """,
+                        (now_ts, vc.id),
+                    )
+            await db.commit()
+
+    async def delete_channel_pair(
+        self,
+        guild: discord.Guild,
+        text_channel_id: int,
+        voice_channel_id: int,
+        reason: str,
+    ):
+        for ch_id in (voice_channel_id, text_channel_id):
+            ch = guild.get_channel(ch_id)
+            if ch is not None:
+                try:
+                    await ch.delete(reason=reason)
+                except discord.NotFound:
+                    pass
+                except discord.Forbidden:
+                    logger.warning("Trūksta teisių ištrinti kanalą %s", ch_id)
+                except Exception as exc:
+                    logger.error("Klaida trinant kanalą %s: %s", ch_id, exc)
+
+    @tasks.loop(minutes=1)
+    async def cleanup_temp_channels(self):
+        """Kas minutę tikrina, kurių laikinų kanalų neaktyvumo laikas baigėsi."""
+        now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT tc.*, COALESCE(gc.temp_timeout_minutes, ?) AS timeout_min
+                FROM temp_channels tc
+                LEFT JOIN guild_config gc ON tc.guild_id = gc.guild_id
+                """,
+                (DEFAULT_TEMP_TIMEOUT_MIN,),
+            ) as cursor:
+                rows = await cursor.fetchall()
+
+            for row in rows:
+                guild = self.get_guild(row["guild_id"])
+                if not guild:
+                    continue
+
+                vc = guild.get_channel(row["voice_channel_id"])
+                tc = guild.get_channel(row["text_channel_id"])
+
+                if vc is None and tc is None:
+                    await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
+                    await db.commit()
+                    continue
+
+                if not isinstance(vc, discord.VoiceChannel):
+                    await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
+                    await db.commit()
+                    await self.delete_channel_pair(
+                        guild,
+                        row["text_channel_id"],
+                        row["voice_channel_id"],
+                        reason="Susijęs laikinas balso kanalas jau nebeegzistuoja",
+                    )
+                    continue
+
+                human_count = sum(1 for m in vc.members if not m.bot)
+                if human_count > 0:
+                    if row["empty_since"] is not None:
+                        await db.execute(
+                            "UPDATE temp_channels SET empty_since = NULL WHERE id = ?",
+                            (row["id"],),
+                        )
+                        await db.commit()
+                    continue
+
+                empty_since = row["empty_since"]
+                if empty_since is None:
+                    await db.execute(
+                        "UPDATE temp_channels SET empty_since = ? WHERE id = ?",
+                        (now_ts, row["id"]),
+                    )
+                    await db.commit()
+                    continue
+
+                if now_ts - empty_since >= row["timeout_min"] * 60:
+                    await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
+                    await db.commit()
+                    await self.delete_channel_pair(
+                        guild,
+                        row["text_channel_id"],
+                        row["voice_channel_id"],
+                        reason=f"Laikinas kanalas neaktyvus ilgiau nei {row['timeout_min']} min.",
+                    )
+
+    @cleanup_temp_channels.before_loop
+    async def before_cleanup_temp_channels(self):
+        await self.wait_until_ready()
+
+    @tasks.loop(minutes=CHECK_INTERVAL)
+    async def periodic_check(self):
+        await self.check_feeds()
+
+    @periodic_check.before_loop
+    async def before_periodic_check(self):
+        await self.wait_until_ready()
+
+    async def check_feeds(self):
+        if self._check_lock.locked():
+            return
+
+        async with self._check_lock:
+            async with aiosqlite.connect(DB_PATH) as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute("SELECT * FROM feeds") as cursor:
+                    feeds = await cursor.fetchall()
+
+                now = datetime.now(LOCAL_TZ)
+
+                for feed in feeds:
+                    channel = self.get_channel(feed["channel_id"])
+                    if channel is None:
+                        try:
+                            channel = await self.fetch_channel(feed["channel_id"])
+                        except Exception:
+                            logger.warning(
+                                "Nepavyko rasti kanalo %s (feed %s)",
+                                feed["channel_id"],
+                                feed["id"],
+                            )
+                            continue
+
+                    thresholds = sorted(
+                        [int(x) for x in feed["alert_days"].split(",") if x.isdigit()],
+                        reverse=True,
+                    )
+                    if not thresholds:
+                        continue
+
+                    try:
+                        events = await fetch_and_parse_ics(feed["url"])
+                        await save_known_courses(feed["guild_id"], events)
+                    except Exception as exc:
+                        logger.error("Klaida tikrinant feed %s: %s", feed["id"], exc)
+                        continue
+
+                    for ev in events:
+                        seconds_left = (ev["deadline"] - now).total_seconds()
+                        if seconds_left <= 0:
+                            continue
+
+                        days_left_ceil = math.ceil(seconds_left / 86400)
+                        deadline_ts = int(ev["deadline"].timestamp())
+
+                        triggered = [t for t in thresholds if days_left_ceil <= t]
+                        if not triggered:
+                            continue
+
+                        active_threshold = min(triggered)
+
+                        async with db.execute(
+                            """
+                            SELECT 1 FROM sent_notifications
+                            WHERE feed_id = ? AND event_uid = ? AND threshold_days = ? AND deadline_ts = ?
+                            """,
+                            (feed["id"], ev["uid"], active_threshold, deadline_ts),
+                        ) as c:
+                            already_sent = await c.fetchone()
+
+                        if not already_sent:
+                            await self.send_deadline_embed(
+                                channel, feed["name"], ev, active_threshold, days_left_ceil
+                            )
+
+                        for t in triggered:
+                            await db.execute(
+                                """
+                                INSERT OR IGNORE INTO sent_notifications
+                                (feed_id, event_uid, threshold_days, deadline_ts)
+                                VALUES (?, ?, ?, ?)
+                                """,
+                                (feed["id"], ev["uid"], t, deadline_ts),
+                            )
+                        await db.commit()
+
+    async def send_deadline_embed(
+        self,
+        channel: discord.abc.Messageable,
+        feed_name: str,
+        ev: dict,
+        threshold: int,
+        days_left: int,
+    ):
+        deadline_ts = int(ev["deadline"].timestamp())
+        color = discord.Color.red() if threshold <= 1 else discord.Color.orange()
+
+        embed = discord.Embed(
+            title=f"Artėjantis atsiskaitymas: {ev['summary']}",
+            color=color,
+            timestamp=datetime.now(LOCAL_TZ),
+        )
+        if ev["course"]:
+            embed.add_field(name="Modulis", value=ev["course"], inline=True)
+        embed.add_field(name="Šaltinis", value=feed_name, inline=True)
+        embed.add_field(
+            name="Terminas",
+            value=f"<t:{deadline_ts}:F> (<t:{deadline_ts}:R>)",
+            inline=False,
+        )
+
+        if ev["description"]:
+            clean_desc = ev["description"][:400]
+            if len(ev["description"]) > 400:
+                clean_desc += "..."
+            embed.add_field(name="Aprašymas", value=clean_desc, inline=False)
+
+        embed.set_footer(text=f"Priminimo riba: {threshold} d. (liko ~{days_left} d.)")
+        await channel.send(embed=embed)
+
+
+if __name__ == "__main__":
+    if not DISCORD_TOKEN:
+        raise RuntimeError("Nenurodytas DISCORD_TOKEN aplinkos kintamasis.")
+    bot = MoodleBot()
+    bot.run(DISCORD_TOKEN)
