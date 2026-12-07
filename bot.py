@@ -49,6 +49,20 @@ def slugify_channel_name(name: str) -> str:
     return cleaned[:90] or "laikinas-kanalas"
 
 
+def format_time_remaining(seconds_left: int) -> str:
+    """Suformatuoja likusį laiką iki termino trumpam statuso tekstui."""
+    seconds_left = max(0, seconds_left)
+    days, rem = divmod(seconds_left, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes = max(1, rem // 60)
+
+    if days > 0:
+        return f"po {days} d. {hours} val." if hours > 0 else f"po {days} d."
+    if hours > 0:
+        return f"po {hours} val. {minutes} min." if minutes > 0 else f"po {hours} val."
+    return f"po {minutes} min."
+
+
 def parse_ics_datetime(dt_prop) -> datetime | None:
     """Konvertuoja iCalendar DTSTART/DTEND į lokalų laiko juostos datetime objektą."""
     if not dt_prop:
@@ -131,6 +145,28 @@ async def save_known_courses(guild_id: int, events: list[dict]):
         await db.commit()
 
 
+async def update_cached_events(feed_id: int, events: list[dict]):
+    """Atnaujina šaltinio įvykių podėlį, naudojamą boto statuso tekstui."""
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM cached_events WHERE feed_id = ?", (feed_id,))
+        for ev in events:
+            await db.execute(
+                """
+                INSERT OR REPLACE INTO cached_events
+                (feed_id, event_uid, summary, course, deadline_ts)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (
+                    feed_id,
+                    ev["uid"],
+                    ev["summary"],
+                    ev["course"],
+                    int(ev["deadline"].timestamp()),
+                ),
+            )
+        await db.commit()
+
+
 class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
     feed_name = discord.ui.TextInput(
         label="Pavadinimas (nebūtina)",
@@ -194,6 +230,9 @@ class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
             feed_id = cursor.lastrowid
             await db.commit()
 
+        if feed_id is not None:
+            await update_cached_events(feed_id, events)
+
         now = datetime.now(LOCAL_TZ)
         upcoming_count = sum(1 for e in events if e["deadline"] > now)
 
@@ -205,6 +244,7 @@ class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
             ephemeral=True,
         )
 
+        await self.bot.update_presence_status()
         await self.bot.check_feeds()
 
 
@@ -286,6 +326,7 @@ class MoodleGroup(app_commands.Group):
                 (id, interaction.guild_id),
             )
             await db.execute("DELETE FROM sent_notifications WHERE feed_id = ?", (id,))
+            await db.execute("DELETE FROM cached_events WHERE feed_id = ?", (id,))
             await db.commit()
 
         if cursor.rowcount == 0:
@@ -293,6 +334,7 @@ class MoodleGroup(app_commands.Group):
                 f"Šaltinis su ID `{id}` nerastas.", ephemeral=True
             )
         else:
+            await self.bot.update_presence_status()
             await interaction.response.send_message(
                 f"Šaltinis su ID `{id}` pašalintas.", ephemeral=True
             )
@@ -325,6 +367,7 @@ class MoodleGroup(app_commands.Group):
         for feed in feeds:
             try:
                 events = await fetch_and_parse_ics(feed["url"])
+                await update_cached_events(feed["id"], events)
                 if interaction.guild_id:
                     await save_known_courses(interaction.guild_id, events)
                 for ev in events:
@@ -333,6 +376,8 @@ class MoodleGroup(app_commands.Group):
                         collected.append((ev["deadline"], feed["name"], ev))
             except Exception as exc:
                 logger.warning("Klaida nuskaitant feed %s: %s", feed["id"], exc)
+
+        await self.bot.update_presence_status()
 
         if not collected:
             await interaction.followup.send(
@@ -746,6 +791,7 @@ class MoodleBot(commands.Bot):
         self.tree.add_command(create_temp_channels)
         self.tree.add_command(ConfigGroup())
         self._check_lock = asyncio.Lock()
+        self._last_status_text: str | None = None
 
     async def setup_hook(self):
         os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -770,6 +816,18 @@ class MoodleBot(commands.Bot):
                     threshold_days INTEGER NOT NULL,
                     deadline_ts INTEGER NOT NULL,
                     PRIMARY KEY (feed_id, event_uid, threshold_days, deadline_ts)
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS cached_events (
+                    feed_id INTEGER NOT NULL,
+                    event_uid TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    course TEXT NOT NULL,
+                    deadline_ts INTEGER NOT NULL,
+                    PRIMARY KEY (feed_id, event_uid)
                 )
                 """
             )
@@ -817,11 +875,72 @@ class MoodleBot(commands.Bot):
         await self.tree.sync()
         self.periodic_check.start()
         self.cleanup_temp_channels.start()
+        self.status_update_loop.start()
 
     async def on_ready(self):
         logger.info("Prisijungta kaip %s (ID: %s)", self.user, self.user.id)
         self.tree.on_error = self.on_app_command_error
         await self.reconcile_temp_channels_on_startup()
+        await self.update_presence_status()
+
+    async def update_presence_status(self):
+        """Atnaujina boto Rich Status tekstą su artimiausiu atsiskaitymu."""
+        if not self.is_ready():
+            return
+
+        now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                """
+                SELECT summary, course, deadline_ts
+                FROM cached_events
+                WHERE deadline_ts > ?
+                ORDER BY deadline_ts ASC
+                LIMIT 1
+                """,
+                (now_ts,),
+            ) as cursor:
+                nearest = await cursor.fetchone()
+
+            if nearest:
+                time_part = format_time_remaining(nearest["deadline_ts"] - now_ts)
+                title_part = (
+                    f"{nearest['summary']} ({nearest['course']})"
+                    if nearest["course"]
+                    else nearest["summary"]
+                )
+                status_text = f"⏰ {time_part} • {title_part}"
+                if len(status_text) > 128:
+                    status_text = status_text[:125] + "..."
+            else:
+                async with db.execute("SELECT COUNT(*) AS cnt FROM feeds") as cursor:
+                    feed_count = (await cursor.fetchone())["cnt"]
+                status_text = (
+                    "✅ Nėra artėjančių atsiskaitymų"
+                    if feed_count > 0
+                    else "📅 Laukiama Moodle kalendoriaus (/moodle)"
+                )
+
+        if status_text == self._last_status_text:
+            return
+
+        try:
+            await self.change_presence(
+                activity=discord.CustomActivity(name=status_text)
+            )
+            self._last_status_text = status_text
+        except Exception as exc:
+            logger.debug("Nepavyko atnaujinti boto statuso: %s", exc)
+
+    @tasks.loop(minutes=1)
+    async def status_update_loop(self):
+        """Kas minutę perskaičiuoja likusį laiką boto statuso juostoje."""
+        await self.update_presence_status()
+
+    @status_update_loop.before_loop
+    async def before_status_update_loop(self):
+        await self.wait_until_ready()
 
     async def on_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
@@ -1080,6 +1199,7 @@ class MoodleBot(commands.Bot):
                     try:
                         events = await fetch_and_parse_ics(feed["url"])
                         await save_known_courses(feed["guild_id"], events)
+                        await update_cached_events(feed["id"], events)
                     except Exception as exc:
                         logger.error("Klaida tikrinant feed %s: %s", feed["id"], exc)
                         continue
@@ -1122,6 +1242,8 @@ class MoodleBot(commands.Bot):
                                 (feed["id"], ev["uid"], t, deadline_ts),
                             )
                         await db.commit()
+
+            await self.update_presence_status()
 
     async def send_deadline_embed(
         self,
