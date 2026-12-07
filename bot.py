@@ -129,7 +129,7 @@ def build_temp_workspace_embed(
         f"Sukūrė: {creator_mention}\n"
         f"Balso kanalas: <#{voice_channel_id}>\n\n"
         f"Šie kanalai bus automatiškai ištrinti praėjus **{duration_label}** "
-        f"po to, kai balso kanale neliks dalyvių."
+        f"nuo paskutinio aktyvumo (kai balso kanale nelieka dalyvių ir nerašoma teksto kanale)."
     )
     if extended_by_mention:
         desc += f"\n\nTerminą atnaujino: {extended_by_mention}"
@@ -672,7 +672,7 @@ async def create_temp_channels(
         f"Sukurti laikini kanalai temai **{clean_title}**:{cat_note}\n"
         f"• Teksto kanalas: <#{text_channel.id}>\n"
         f"• Balso kanalas: <#{voice_channel.id}>\n"
-        f"• Automatinis ištrynimas be dalyvių: po **{duration_label}**",
+        f"• Automatinis ištrynimas po neaktyvumo (VC ir teksto kanale): po **{duration_label}**",
         ephemeral=True,
     )
 
@@ -772,7 +772,7 @@ async def extend_temp_channel(
         notice_embed = discord.Embed(
             description=(
                 f"⏳ {interaction.user.mention} atnaujino šių kanalų gyvavimo terminą: "
-                f"jie bus ištrinti praėjus **{duration_label}** po paskutinio dalyvio išėjimo iš balso kanalo."
+                f"jie bus ištrinti praėjus **{duration_label}** nuo paskutinio aktyvumo balso arba teksto kanale."
             ),
             color=discord.Color.green(),
         )
@@ -967,10 +967,10 @@ class ConfigGroup(app_commands.Group):
 
     @app_commands.command(
         name="laikas",
-        description="Nustato, po kiek minučių be dalyvių ištrinti laikinus kanalus",
+        description="Nustato, po kiek minučių neaktyvumo (VC ir teksto kanale) ištrinti kanalus",
     )
     @app_commands.describe(
-        minutes="Laikas minutėmis nuo paskutinio dalyvio išėjimo (1–20160 min., t. y. iki 14 d.)",
+        minutes="Laikas minutėmis nuo paskutinio aktyvumo (1–20160 min., t. y. iki 14 d.)",
     )
     async def set_timeout(
         self,
@@ -1252,6 +1252,40 @@ class MoodleBot(commands.Bot):
                 row["voice_channel_id"],
                 reason=f"Rankiniu būdu uždarė {interaction.user}",
             )
+
+    async def on_message(self, message: discord.Message):
+        """Atnaujina laikino kanalo neaktyvumo laikmatį parašius žinutę teksto kanale."""
+        if (
+            message.guild is not None
+            and not message.author.bot
+            and not message.is_system()
+        ):
+            now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+            async with aiosqlite.connect(DB_PATH) as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    """
+                    SELECT id, voice_channel_id
+                    FROM temp_channels
+                    WHERE guild_id = ? AND text_channel_id = ?
+                    """,
+                    (message.guild.id, message.channel.id),
+                ) as cursor:
+                    row = await cursor.fetchone()
+
+                if row is not None:
+                    vc = message.guild.get_channel(row["voice_channel_id"])
+                    has_humans = isinstance(vc, discord.VoiceChannel) and any(
+                        not m.bot for m in vc.members
+                    )
+                    new_empty_since = None if has_humans else now_ts
+                    await db.execute(
+                        "UPDATE temp_channels SET empty_since = ? WHERE id = ?",
+                        (new_empty_since, row["id"]),
+                    )
+                    await db.commit()
+
+        await self.process_commands(message)
 
     async def reconcile_temp_channels_on_startup(self):
         """Po boto perkrovimo sutikrina esamus laikinus balso kanalus su dalyviais."""
