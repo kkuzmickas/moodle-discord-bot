@@ -1,0 +1,15 @@
+services:
+  moodle-bot:
+    build: .
+    container_name: moodle-discord-bot
+    restart: unless-stopped
+    environment:
+      - DISCORD_TOKEN=${DISCORD_TOKEN}
+      - CHECK_INTERVAL_MINUTES=${CHECK_INTERVAL_MINUTES:-30}
+      - TZ=Europe/Vilnius
+      - DB_PATH=/app/data/moodle_bot.db
+    volumes:
+      - moodle_data:/app/data
+
+volumes:
+  moodle_data:
