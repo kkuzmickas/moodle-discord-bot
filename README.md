@@ -1,86 +1,84 @@
-# Moodle pranešimų ir laikinų kanalų Discord botas
+# Moodle Notifications & Temporary Channels Discord Bot
 
-**Discord botas**, sukurtas automatizuoti Moodle atsiskaitymų priminimus ir palengvinti bendrą darbą laikinuose teksto bei balso kanaluose. Botas periodiškai nuskaito Moodle `.ics` kalendoriaus nuorodas, siunčia priminimus apie artėjančius terminus, atnaujina savo būsenos juostą (*Rich Status*) ir leidžia viena komanda susikurti laikiną darbo erdvę pasirinktam moduliui ar temai.
+A **Discord bot** built with `discord.py` that automates Moodle assignment deadline reminders and provides on-demand temporary text and voice workspaces. It periodically fetches Moodle `.ics` calendar feeds, sends deadline alerts, displays a live countdown to the next deadline in its Rich Status, and automatically cleans up inactive temporary channels.
 
----
+## Key Features
 
-## Pagrindinės funkcijos
-
-* **Moodle `.ics` kalendorių stebėjimas:**
-  * Palaiko kelias kalendoriaus nuorodas viename serveryje (pvz., atskiriems moduliams ar bendram tvarkaraščiui).
-  * Siunčia spalvomis koduotus pranešimus (*Embed*) likus pasirinktam dienų skaičiui iki termino (numatyta: `7, 3, 1` d.).
-  * Automatiškai paslepia `authtoken` parametrą peržiūrint sukonfigūruotų šaltinių sąrašą.
-* **Dinaminis būsenos tekstas (*Rich Status*):**
-  * Boto profilyje narių sąraše kas minutę atnaujinamas likęs laikas iki paties artimiausio atsiskaitymo (pvz., `⏰ po 2 d. 4 val. • 1 kontrolinis darbas`).
-* **Laikini teksto ir balso kanalai (`/prideti`):**
-  * Vienu metu sukuria susietą teksto ir balso kanalų porą pasirinktoje kategorijoje.
-  * Kuriant kanalą automatiškai siūlo iš Moodle tvarkaraščių ištrauktus modulių pavadinimus (*autocomplete*).
-  * Leidžia nurodyti individualų kanalo gyvavimo terminą iki **14 dienų** (pvz., `30m`, `2h`, `3d`, `14d`) arba pratęsti jį vėliau su `/pratesti`.
-  * **Išmanus neaktyvumo sekimas:** kanalai automatiškai ištrinami tik tada, kai pasibaigia nustatytas laikas po to, kai balso kanale nelieka žmonių **ir** teksto kanale nerašomos naujos žinutės. Taip pat yra mygtukas **„Uždaryti kanalus dabar“** momentiniam uždarymui.
-* **Teisių valdymas (`/config role`):**
-  * Serverio administratoriai gali deleguoti `/config` nustatymų keitimą pasirinktai rolei (pvz., grupės seniūnui ar moderatoriams).
+* **Moodle `.ics` Calendar Monitoring:**
+  * Supports multiple Moodle calendar feeds per Discord server (for individual courses or a full schedule).
+  * Sends color-coded embed reminders at customizable intervals before each deadline (default: `7, 3, 1` days).
+  * Automatically masks sensitive `authtoken` query parameters when listing feeds.
+* **Live Countdown Rich Status:**
+  * Updates the bot's custom status in the member list every minute with the remaining time until the nearest upcoming assignment (e.g., `⏰ po 2 d. 4 val. • 1 kontrolinis darbas`).
+* **Temporary Text & Voice Channels (`/prideti` & `/pratesti`):**
+  * Creates a paired text and voice channel inside a configured server category.
+  * Provides course name **autocomplete** populated directly from your Moodle `.ics` feeds.
+  * Supports custom inactivity timeouts up to **14 days** (`30m`, `2h`, `3d`, `14d`, or minutes `1`–`20160`) both at creation and via `/pratesti`.
+  * **Dual-Activity Inactivity Tracking:** Channels are deleted only after the timeout expires with **no human participants** in the voice channel **and** **no new messages** in the text channel. Includes an instant **"Uždaryti kanalus dabar"** (*Close channels now*) button.
+* **Role-Based Configuration (`/config`):**
+  * Administrators can assign a specific Discord role allowed to manage `/config` settings.
 
 ---
 
-## Komandų sąrašas
+## Slash Commands
 
-### Moodle pranešimai
+### Moodle Feed Management (`/moodle`)
 
-| Komanda | Parametrai | Aprašymas |
+| Command | Parameters | Description |
 | :--- | :--- | :--- |
-| `/moodle prideti` | `kanalas`, `dienos` *(numatyta: `7, 3, 1`)* | Atidaro formą naujai Moodle `.ics` nuorodai ir pavadinimui pridėti. |
-| `/moodle sarasas` | — | Parodo visus serveryje pridėtus Moodle kalendoriaus šaltinius ir jų ID. |
-| `/moodle istrinti` | `id` | Pašalina Moodle šaltinį pagal jo ID iš `/moodle sarasas`. |
-| `/moodle artimiausi` | `dienos` *(numatyta: `14`)* | Parodo artimiausius atsiskaitymus iš visų pridėtų šaltinių. |
+| `/moodle prideti` | `kanalas`, `dienos` *(default: `7, 3, 1`)* | Opens a modal to register a new Moodle `.ics` export URL and optional feed name. |
+| `/moodle sarasas` | — | Lists all configured Moodle feeds, target channels, reminder intervals, and IDs. |
+| `/moodle istrinti` | `id` | Deletes a Moodle feed and its cached events by ID. |
+| `/moodle artimiausi` | `dienos` *(default: `14`)* | Displays all upcoming deadlines within the specified number of days. |
 
-### Laikini kanalai
+### Temporary Channels
 
-| Komanda | Parametrai | Aprašymas |
+| Command | Parameters | Description |
 | :--- | :--- | :--- |
-| `/prideti` | `pavadinimas`, `laikas` *(nebūtina)* | Sukuria laikiną teksto ir balso kanalą. `laikas` palaiko formatus `30m`, `2h`, `3d`, `14d` arba minutes (`1`–`20160`). |
-| `/pratesti` | `laikas`, `kanalas` *(nebūtina)* | Atnaujina laikino kanalo neaktyvumo terminą (iki `14d`) ir iš naujo paleidžia laikmatį. |
+| `/prideti` | `pavadinimas`, `laikas` *(optional)* | Creates a temporary text and voice channel pair. `laikas` accepts `30m`, `2h`, `3d`, `14d`, or minutes (`1`–`20160`). |
+| `/pratesti` | `laikas`, `kanalas` *(optional)* | Updates a temporary channel's inactivity timeout (up to `14d`) and resets its inactivity timer. |
 
-### Konfigūracija (`/config`)
+### Server Configuration (`/config`)
 
-> Prieigą prie `/config` komandų turi vartotojai su **Manage Server** / **Administrator** teise arba priskirta valdymo role.
+> Restricted to users with **Manage Server** / **Administrator** permissions or the configured management role.
 
-| Komanda | Parametrai | Aprašymas |
+| Command | Parameters | Description |
 | :--- | :--- | :--- |
-| `/config kategorija` | `kategorija` *(nebūtina)* | Nustato kategoriją, kurioje bus kuriami nauji laikini kanalai. |
-| `/config laikas` | `minutes` (`1`–`20160`) | Nustato numatytąjį neaktyvumo laiką minutėmis (iki 14 d.). |
-| `/config role` | `role` *(nebūtina)* | Priskiria rolę, galinčią keisti `/config` nustatymus (tik administratoriams). |
-| `/config perziura` | — | Parodo dabartinę serverio konfigūraciją ir aktyvių laikinų kanalų skaičių. |
+| `/config kategorija` | `kategorija` *(optional)* | Sets the category where new temporary channels are placed. |
+| `/config laikas` | `minutes` (`1`–`20160`) | Sets the default server-wide inactivity timeout in minutes (up to 14 days). |
+| `/config role` | `role` *(optional)* | Grants `/config` access to a specific role (administrators only). |
+| `/config perziura` | — | Shows current server settings and the number of active temporary workspaces. |
 
 ---
 
-## Paruošimas Discord Developer Portal
+## Discord Developer Portal Setup
 
-1. Sukurkite naują aplikaciją [Discord Developer Portal](https://discord.com/developers/applications) ir skiltyje **Bot** sugeneruokite žetoną (`DISCORD_TOKEN`).
-2. **Privileged Gateway Intents:** jokių papildomų privilegijuotų leidimų (*Message Content*, *Server Members*, *Presence*) įjungti **nereikia** — botas naudoja tik standartinius `Intents.default()`.
-3. **OAuth2 → URL Generator:** pažymėkite `bot` bei `applications.commands` ir suteikite šias teises:
+1. Create an application in the [Discord Developer Portal](https://discord.com/developers/applications) and copy your bot token (`DISCORD_TOKEN`) from the **Bot** tab.
+2. **Privileged Gateway Intents:** No privileged intents (*Message Content*, *Server Members*, or *Presence*) are needed—the bot operates using standard `Intents.default()`.
+3. **OAuth2 → URL Generator:** Select `bot` and `applications.commands`, then enable the following permissions:
    * `View Channels`
    * `Send Messages`
    * `Embed Links`
-   * `Manage Channels` *(būtina laikinų kanalų kūrimui ir trynimui)*
+   * `Manage Channels` *(required to create and delete temporary channels)*
 
 ---
 
-## Aplinkos kintamieji
+## Configuration (Environment Variables)
 
-| Kintamasis | Privalomas | Numatytoji reikšmė | Aprašymas |
+| Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
-| `DISCORD_TOKEN` | Taip | — | Discord boto prieigos raktas (*Token*). |
-| `DB_PATH` | Ne | `/app/data/moodle_bot.db` | Kelias iki SQLite duomenų bazės failo. |
-| `CHECK_INTERVAL_MINUTES` | Ne | `30` | Kas kiek minučių tikrinti Moodle `.ics` kalendorius. |
-| `TZ` | Ne | `Europe/Vilnius` | Laiko juosta terminų skaičiavimui. |
+| `DISCORD_TOKEN` | Yes | — | Discord bot authentication token. |
+| `DB_PATH` | No | `/app/data/moodle_bot.db` | Path to the SQLite database file. |
+| `CHECK_INTERVAL_MINUTES` | No | `30` | How often (in minutes) Moodle `.ics` feeds are polled. |
+| `TZ` | No | `Europe/Vilnius` | Timezone used for parsing and displaying event deadlines. |
 
 ---
 
-## Diegimas ir paleidimas
+## Installation & Deployment
 
-### 1. Naudojant Docker Compose (rekomenduojama)
+### Option 1: Docker Compose (Recommended)
 
-Sukurkite `docker-compose.yml` failą ir nurodykite savo `DISCORD_TOKEN`:
+1. Ensure your project directory contains `bot.py`, `requirements.txt`, `Dockerfile`, and `docker-compose.yml`:
 
 ```yaml
 services:
@@ -89,7 +87,7 @@ services:
     container_name: moodle-discord-bot
     restart: unless-stopped
     environment:
-      DISCORD_TOKEN: "jusu_discord_boto_tokenas"
+      DISCORD_TOKEN: "your_discord_bot_token"
       DB_PATH: "/app/data/moodle_bot.db"
       CHECK_INTERVAL_MINUTES: "30"
       TZ: "Europe/Vilnius"
@@ -97,39 +95,44 @@ services:
       - ./data:/app/data
 ```
 
-Paleiskite konteinerį:
+2. Build and start the container:
 
 ```bash
 docker compose up -d --build
 ```
 
-### 2. Paleidimas lokaliai (Python 3.11+)
+*(Compatible with **Portainer** Git stacks using **Pull and redeploy**.)*
 
-1. Klonuokite repozitoriją ir įdiekite priklausomybes:
-   ```bash
-   git clone [https://github.com/](https://github.com/)<vartotojas>/<repozitorija>.git
-   cd <repozitorija>
-   python -m venv .venv
-   source .venv/bin/activate  # Windows: .venv\Scripts\activate
-   pip install discord.py aiohttp aiosqlite icalendar python-dotenv
-   ```
+### Option 2: Running Locally (Python 3.11+)
 
-2. Sukurkite `.env` failą pagrindiniame kataloge:
-   ```env
-   DISCORD_TOKEN=jusu_discord_boto_tokenas
-   DB_PATH=./data/moodle_bot.db
-   CHECK_INTERVAL_MINUTES=30
-   TZ=Europe/Vilnius
-   ```
+1. Clone the repository and install dependencies:
 
-3. Paleiskite botą:
-   ```bash
-   python bot.py
-   ```
+```bash
+git clone https://github.com/<username>/<repository>.git
+cd <repository>
+python -m venv .venv
+source .venv/bin/activate  # On Windows: .venv\Scripts\activate
+pip install discord.py aiohttp aiosqlite icalendar python-dotenv
+```
+
+2. Create a `.env` file in the root directory:
+
+```env
+DISCORD_TOKEN=your_discord_bot_token
+DB_PATH=./data/moodle_bot.db
+CHECK_INTERVAL_MINUTES=30
+TZ=Europe/Vilnius
+```
+
+3. Start the bot:
+
+```bash
+python bot.py
+```
 
 ---
 
-## Techninė informacija
+## Architecture & Persistence
 
-* **Duomenų saugojimas:** visi nustatymai, sukonfigūruoti šaltiniai, išsiųstų pranešimų istorija ir aktyvūs laikini kanalai saugomi vietinėje **SQLite** (`aiosqlite`) duomenų bazėje. Paleidus atnaujintą boto versiją, lentelių struktūra atnaujinama automatiškai.
-* **Atsparumas perkrovimams:** po boto ar serverio perkrovimo automatiniu būdu sutikrinami visi esami laikini balso kanalai — jei juose vis dar yra dalyvių, laikmatis lieka sustabdytas.
+* **SQLite Storage (`aiosqlite`):** Feeds, sent notification records, cached upcoming events, guild configurations, and active temporary channel pairs are stored locally in SQLite. Database schema migrations run automatically on startup.
+* **Restart Safety:** Upon restarting, the bot reconciles all tracked temporary voice channels with currently connected members so active channels are never deleted prematurely.
