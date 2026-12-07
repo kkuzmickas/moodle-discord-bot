@@ -508,6 +508,46 @@ class ConfigGroup(app_commands.Group):
             guild_only=True,
         )
 
+    def _has_admin_perms(self, member: discord.Member) -> bool:
+        perms = member.guild_permissions
+        return (
+            member.guild.owner_id == member.id
+            or perms.administrator
+            or perms.manage_guild
+        )
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+            )
+            return False
+
+        if self._has_admin_perms(interaction.user):
+            return True
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                "SELECT config_role_id FROM guild_config WHERE guild_id = ?",
+                (interaction.guild.id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+        role_id = row[0] if row else None
+        if role_id and any(r.id == role_id for r in interaction.user.roles):
+            return True
+
+        role_hint = (
+            f" arba rolės <@&{role_id}>"
+            if role_id and interaction.guild.get_role(role_id)
+            else ""
+        )
+        await interaction.response.send_message(
+            f"Neturite teisės naudoti `/config` komandų. Reikalinga **Manage Server** teisė{role_hint}.",
+            ephemeral=True,
+        )
+        return False
+
     async def _build_status_embed(
         self, db: aiosqlite.Connection, guild: discord.Guild
     ) -> discord.Embed:
@@ -531,6 +571,15 @@ class ConfigGroup(app_commands.Group):
                 cat_obj.name if cat_obj else f"ID `{cfg['temp_category_id']}` (nerasta)"
             )
 
+        role_display = "Tik administratoriai (Manage Server)"
+        if cfg and cfg["config_role_id"]:
+            role_obj = guild.get_role(cfg["config_role_id"])
+            role_display = (
+                role_obj.mention
+                if role_obj
+                else f"ID `{cfg['config_role_id']}` (nerasta)"
+            )
+
         timeout_val = cfg["temp_timeout_minutes"] if cfg else DEFAULT_TEMP_TIMEOUT_MIN
 
         embed = discord.Embed(
@@ -548,11 +597,56 @@ class ConfigGroup(app_commands.Group):
             inline=True,
         )
         embed.add_field(
+            name="Valdymo rolė",
+            value=role_display,
+            inline=False,
+        )
+        embed.add_field(
             name="Aktyvių laikinų porų",
             value=str(active_cnt),
             inline=False,
         )
         return embed
+
+    @app_commands.command(
+        name="role",
+        description="Nustato rolę, kuriai leidžiama keisti /config nustatymus",
+    )
+    @app_commands.describe(
+        role="Pasirinkite rolę (palikite tuščią, jei norite leisti tik administratoriams)",
+    )
+    async def set_role(
+        self,
+        interaction: discord.Interaction,
+        role: discord.Role | None = None,
+    ):
+        if not interaction.guild or not isinstance(interaction.user, discord.Member):
+            await interaction.response.send_message(
+                "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+            )
+            return
+
+        if not self._has_admin_perms(interaction.user):
+            await interaction.response.send_message(
+                "Pakeisti valdymo rolę gali tik serverio administratorius (su **Manage Server** teise).",
+                ephemeral=True,
+            )
+            return
+
+        role_id = role.id if role is not None else None
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                INSERT INTO guild_config (guild_id, temp_timeout_minutes, temp_category_id, config_role_id)
+                VALUES (?, ?, NULL, ?)
+                ON CONFLICT(guild_id) DO UPDATE SET config_role_id = excluded.config_role_id
+                """,
+                (interaction.guild.id, DEFAULT_TEMP_TIMEOUT_MIN, role_id),
+            )
+            await db.commit()
+            embed = await self._build_status_embed(db, interaction.guild)
+
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(
         name="kategorija",
@@ -693,10 +787,18 @@ class MoodleBot(commands.Bot):
                 CREATE TABLE IF NOT EXISTS guild_config (
                     guild_id INTEGER PRIMARY KEY,
                     temp_timeout_minutes INTEGER NOT NULL DEFAULT 30,
-                    temp_category_id INTEGER
+                    temp_category_id INTEGER,
+                    config_role_id INTEGER
                 )
                 """
             )
+            try:
+                await db.execute(
+                    "ALTER TABLE guild_config ADD COLUMN config_role_id INTEGER"
+                )
+            except aiosqlite.OperationalError:
+                pass
+
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS temp_channels (
@@ -724,6 +826,13 @@ class MoodleBot(commands.Bot):
     async def on_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ):
+        if isinstance(error, app_commands.CheckFailure):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "Neturite teisės vykdyti šios komandos.", ephemeral=True
+                )
+            return
+
         if isinstance(error, app_commands.TransformerError):
             msg = (
                 "Nepavyko atpažinti pasirinkto kanalo arba kategorijos. Įsitikinkite, kad:\n"
