@@ -102,18 +102,220 @@ def format_duration_lt(minutes: int) -> str:
     return " ".join(parts)
 
 
+async def parse_targets_from_text(
+    guild: discord.Guild, raw: str
+) -> tuple[list[discord.Member], list[discord.Role], list[str]]:
+    """
+    Iš teksto (pvz. '@Jonas @Grupė' arba ID) ištraukia serverio narius ir roles.
+    Grąžina (narių sąrašą, rolių sąrašą, neatpažintų fragmentų sąrašą).
+    """
+    user_ids: list[int] = []
+    role_ids: list[int] = []
+    raw_ids: list[int] = []
+
+    seen_users: set[int] = set()
+    seen_roles: set[int] = set()
+    seen_raw: set[int] = set()
+
+    def _collect_user(match: re.Match) -> str:
+        uid = int(match.group(1))
+        if uid not in seen_users:
+            seen_users.add(uid)
+            user_ids.append(uid)
+        return " "
+
+    def _collect_role(match: re.Match) -> str:
+        rid = int(match.group(1))
+        if rid not in seen_roles:
+            seen_roles.add(rid)
+            role_ids.append(rid)
+        return " "
+
+    def _collect_raw(match: re.Match) -> str:
+        tid = int(match.group(1))
+        if tid not in seen_raw:
+            seen_raw.add(tid)
+            raw_ids.append(tid)
+        return " "
+
+    cleaned = re.sub(r"<@&(\d+)>", _collect_role, raw)
+    cleaned = re.sub(r"<@!?(\d+)>", _collect_user, cleaned)
+    cleaned = re.sub(r"\b(\d{17,20})\b", _collect_raw, cleaned)
+
+    members: list[discord.Member] = []
+    roles: list[discord.Role] = []
+    unresolved: list[str] = []
+
+    for rid in role_ids:
+        role = guild.get_role(rid)
+        if role is not None and not role.is_default():
+            roles.append(role)
+        else:
+            unresolved.append(f"<@&{rid}>")
+
+    for uid in user_ids:
+        member = guild.get_member(uid)
+        if member is None:
+            try:
+                member = await guild.fetch_member(uid)
+            except (discord.NotFound, discord.HTTPException):
+                member = None
+        if member is not None:
+            members.append(member)
+        else:
+            unresolved.append(f"<@{uid}>")
+
+    for tid in raw_ids:
+        role = guild.get_role(tid)
+        if role is not None and not role.is_default():
+            if role.id not in seen_roles:
+                seen_roles.add(role.id)
+                roles.append(role)
+            continue
+
+        member = guild.get_member(tid)
+        if member is None:
+            try:
+                member = await guild.fetch_member(tid)
+            except (discord.NotFound, discord.HTTPException):
+                member = None
+        if member is not None:
+            if member.id not in seen_users:
+                seen_users.add(member.id)
+                members.append(member)
+        else:
+            unresolved.append(str(tid))
+
+    # Jei liko paprasto teksto be @ mention, bandome atpažinti pagal rolę arba nario vardą
+    leftover_tokens = [
+        tok.strip().lstrip("@")
+        for tok in re.split(r"[,;\s]+", cleaned)
+        if tok.strip().lstrip("@")
+    ]
+    for tok in leftover_tokens:
+        tok_lower = tok.lower()
+        matched_role = next(
+            (
+                r
+                for r in guild.roles
+                if not r.is_default() and r.name.lower() == tok_lower
+            ),
+            None,
+        )
+        if matched_role is not None:
+            if matched_role.id not in seen_roles:
+                seen_roles.add(matched_role.id)
+                roles.append(matched_role)
+            continue
+
+        matched_member = next(
+            (
+                m
+                for m in guild.members
+                if m.name.lower() == tok_lower or m.display_name.lower() == tok_lower
+            ),
+            None,
+        )
+        if matched_member is not None:
+            if matched_member.id not in seen_users:
+                seen_users.add(matched_member.id)
+                members.append(matched_member)
+        else:
+            unresolved.append(tok)
+
+    return members, roles, unresolved
+
+
+def get_channel_allowed_targets(
+    guild: discord.Guild, channel: discord.abc.GuildChannel
+) -> tuple[bool, list[discord.Member], list[discord.Role]]:
+    """
+    Patikrina, ar kanalas apribotas konkretiems žmonėms/rolėms, ir grąžina jų sąrašus.
+    Grąžina (is_private, members, roles).
+    """
+    default_ow = channel.overwrites_for(guild.default_role)
+    is_private = default_ow.view_channel is False
+
+    members: list[discord.Member] = []
+    roles: list[discord.Role] = []
+    for target, overwrite in channel.overwrites.items():
+        if overwrite.view_channel is not True:
+            continue
+        if isinstance(target, discord.Member) and not target.bot:
+            members.append(target)
+        elif isinstance(target, discord.Role) and not target.is_default():
+            roles.append(target)
+
+    return is_private, members, roles
+
+
+def format_targets_list(
+    members: list[discord.Member],
+    roles: list[discord.Role] | None = None,
+    max_len: int = 900,
+) -> str:
+    """Suformatuoja narių ir rolių paminėjimų sąrašą neviršijant Discord Embed limito."""
+    mentions = [r.mention for r in (roles or [])] + [m.mention for m in members]
+    if not mentions:
+        return "Tik kanalo kūrėjas"
+
+    parts: list[str] = []
+    current_len = 0
+    for idx, mention in enumerate(mentions):
+        added_len = len(mention) + (2 if parts else 0)
+        if current_len + added_len > max_len:
+            remaining = len(mentions) - idx
+            parts.append(f"ir dar {remaining}...")
+            break
+        parts.append(mention)
+        current_len += added_len
+
+    return ", ".join(parts)
+
+
+def build_temp_workspace_view() -> discord.ui.View:
+    """Sukuria laikino kanalo valdymo komponentus (žmonių/rolių meniu ir uždarymo mygtuką)."""
+    view = discord.ui.View(timeout=None)
+    view.add_item(
+        discord.ui.MentionableSelect(
+            placeholder="Pridėti žmonių arba rolių į šį kanalą...",
+            min_values=1,
+            max_values=25,
+            custom_id="add_temp_channel_targets",
+        )
+    )
+    view.add_item(
+        discord.ui.Button(
+            label="Uždaryti kanalus dabar",
+            style=discord.ButtonStyle.danger,
+            custom_id="close_temp_channels",
+        )
+    )
+    return view
+
+
 def build_temp_workspace_embed(
     title: str,
     creator_mention: str,
     voice_channel_id: int,
     timeout_min: int,
+    allowed_members: list[discord.Member] | None = None,
+    allowed_roles: list[discord.Role] | None = None,
+    is_private: bool = False,
     extended_by_mention: str | None = None,
 ) -> discord.Embed:
     """Sukuria laikino kanalo informacinę kortelę."""
     duration_label = format_duration_lt(timeout_min)
+    access_line = (
+        f"Dalyviai (privatus): {format_targets_list(allowed_members or [], allowed_roles or [])}"
+        if is_private
+        else "Prieiga: Visi serverio nariai (pasirinkite žmones ar roles žemiau, jei norite apriboti)"
+    )
+
     desc = (
         f"Sukūrė: {creator_mention}\n"
-        f"Balso kanalas: <#{voice_channel_id}>\n\n"
+        f"Balso kanalas: <#{voice_channel_id}>\n"
+        f"{access_line}\n\n"
         f"Šie kanalai bus automatiškai ištrinti praėjus **{duration_label}** "
         f"nuo paskutinio aktyvumo (kai balso kanale nelieka dalyvių ir nerašoma teksto kanale)."
     )
@@ -125,6 +327,97 @@ def build_temp_workspace_embed(
         description=desc,
         color=discord.Color.blurple(),
     )
+
+
+async def grant_temp_channel_access(
+    guild: discord.Guild,
+    text_channel: discord.TextChannel,
+    voice_channel: discord.VoiceChannel,
+    new_members: list[discord.Member],
+    new_roles: list[discord.Role] | None = None,
+    creator_id: int | None = None,
+) -> tuple[
+    list[discord.Member],
+    list[discord.Role],
+    list[discord.Member],
+    list[discord.Role],
+]:
+    """
+    Apriboja kanalus tik kūrėjui, esamiems dalyviams/rolėms ir naujai pridėtiems nariams/rolėms.
+    Grąžina (visus narius, visas roles, tik naujai pridėtus narius, tik naujai pridėtas roles).
+    """
+    existing_member_ids: set[int] = set()
+    ordered_members: list[discord.Member] = []
+
+    existing_role_ids: set[int] = set()
+    ordered_roles: list[discord.Role] = []
+
+    def _add_member(m: discord.Member | None):
+        if m is not None and not m.bot and m.id not in existing_member_ids:
+            existing_member_ids.add(m.id)
+            ordered_members.append(m)
+
+    def _add_role(r: discord.Role | None):
+        if r is not None and not r.is_default() and r.id not in existing_role_ids:
+            existing_role_ids.add(r.id)
+            ordered_roles.append(r)
+
+    if creator_id:
+        _add_member(guild.get_member(creator_id))
+
+    for ch in (text_channel, voice_channel):
+        for target, overwrite in ch.overwrites.items():
+            if overwrite.view_channel is not True:
+                continue
+            if isinstance(target, discord.Member):
+                _add_member(target)
+            elif isinstance(target, discord.Role):
+                _add_role(target)
+
+    before_member_ids = set(existing_member_ids)
+    newly_added_members: list[discord.Member] = []
+    for m in new_members:
+        if not m.bot and m.id not in before_member_ids:
+            newly_added_members.append(m)
+        _add_member(m)
+
+    before_role_ids = set(existing_role_ids)
+    newly_added_roles: list[discord.Role] = []
+    for r in (new_roles or []):
+        if not r.is_default() and r.id not in before_role_ids:
+            newly_added_roles.append(r)
+        _add_role(r)
+
+    default_overwrite = discord.PermissionOverwrite(
+        view_channel=False,
+        connect=False,
+    )
+    bot_overwrite = discord.PermissionOverwrite(
+        view_channel=True,
+        send_messages=True,
+        manage_channels=True,
+        manage_permissions=True,
+        connect=True,
+        speak=True,
+    )
+    allowed_overwrite = discord.PermissionOverwrite(
+        view_channel=True,
+        send_messages=True,
+        read_message_history=True,
+        connect=True,
+        speak=True,
+    )
+
+    for ch in (text_channel, voice_channel):
+        await ch.set_permissions(guild.default_role, overwrite=default_overwrite)
+        if guild.me is not None:
+            await ch.set_permissions(guild.me, overwrite=bot_overwrite)
+        for role in ordered_roles:
+            await ch.set_permissions(role, overwrite=allowed_overwrite)
+        for member in ordered_members:
+            await ch.set_permissions(member, overwrite=allowed_overwrite)
+
+    return ordered_members, ordered_roles, newly_added_members, newly_added_roles
 
 
 def parse_ics_datetime(dt_prop) -> datetime | None:
@@ -500,6 +793,7 @@ async def duration_autocomplete(
 @app_commands.describe(
     pavadinimas="Kanalų pavadinimas (automatiškai siūlomi ir Moodle moduliai)",
     laikas="Neaktyvumo terminas iki ištrynimo (pvz.: 30m, 2h, 3d, 14d; maks. 14 d.)",
+    zmones="Žmonės ir (arba) rolės, kuriems suteikti prieigą (pvz.: @Jonas @Grupė; tuščia – matys visi)",
 )
 @app_commands.autocomplete(
     pavadinimas=course_name_autocomplete,
@@ -510,8 +804,9 @@ async def create_temp_channels(
     interaction: discord.Interaction,
     pavadinimas: str,
     laikas: str | None = None,
+    zmones: str | None = None,
 ):
-    if not interaction.guild:
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message(
             "Ši komanda veikia tik Discord serveryje.", ephemeral=True
         )
@@ -536,6 +831,34 @@ async def create_temp_channels(
             return
         custom_timeout = parsed_min
 
+    is_private = False
+    allowed_members: list[discord.Member] = []
+    allowed_roles: list[discord.Role] = []
+    if zmones is not None and zmones.strip():
+        parsed_members, parsed_roles, unresolved = await parse_targets_from_text(
+            interaction.guild, zmones
+        )
+        if unresolved:
+            await interaction.response.send_message(
+                f"Nepavyko atpažinti šių vartotojų ar rolių: {', '.join(unresolved)}.\n"
+                "Paminėkite juos naudojant `@vartotojas` arba `@rolė`.",
+                ephemeral=True,
+            )
+            return
+
+        is_private = True
+        seen_member_ids: set[int] = set()
+        for m in [interaction.user, *parsed_members]:
+            if not m.bot and m.id not in seen_member_ids:
+                seen_member_ids.add(m.id)
+                allowed_members.append(m)
+
+        seen_role_ids: set[int] = set()
+        for r in parsed_roles:
+            if not r.is_default() and r.id not in seen_role_ids:
+                seen_role_ids.add(r.id)
+                allowed_roles.append(r)
+
     await interaction.response.defer(ephemeral=True)
 
     async with aiosqlite.connect(DB_PATH) as db:
@@ -555,25 +878,65 @@ async def create_temp_channels(
         if isinstance(ch, discord.CategoryChannel):
             category = ch
 
+    overwrites: dict[discord.Role | discord.Member, discord.PermissionOverwrite] | None = None
+    if is_private:
+        overwrites = {
+            interaction.guild.default_role: discord.PermissionOverwrite(
+                view_channel=False,
+                connect=False,
+            ),
+        }
+        if interaction.guild.me is not None:
+            overwrites[interaction.guild.me] = discord.PermissionOverwrite(
+                view_channel=True,
+                send_messages=True,
+                manage_channels=True,
+                manage_permissions=True,
+                connect=True,
+                speak=True,
+            )
+        allowed_ow = discord.PermissionOverwrite(
+            view_channel=True,
+            send_messages=True,
+            read_message_history=True,
+            connect=True,
+            speak=True,
+        )
+        for role in allowed_roles:
+            overwrites[role] = allowed_ow
+        for member in allowed_members:
+            overwrites[member] = allowed_ow
+
     text_name = slugify_channel_name(clean_title)
     voice_name = f"{clean_title}"[:100]
     reason = f"Laikini kanalai (sukūrė {interaction.user})"
 
     try:
-        text_channel = await interaction.guild.create_text_channel(
-            name=text_name,
-            category=category,
-            topic=f"Laikinas pokalbių kanalas: {clean_title}",
-            reason=reason,
-        )
-        voice_channel = await interaction.guild.create_voice_channel(
-            name=voice_name,
-            category=category,
-            reason=reason,
-        )
+        create_text_kwargs: dict = {
+            "name": text_name,
+            "category": category,
+            "topic": f"Laikinas pokalbių kanalas: {clean_title}",
+            "reason": reason,
+        }
+        create_voice_kwargs: dict = {
+            "name": voice_name,
+            "category": category,
+            "reason": reason,
+        }
+        if overwrites is not None:
+            create_text_kwargs["overwrites"] = overwrites
+            create_voice_kwargs["overwrites"] = overwrites
+
+        text_channel = await interaction.guild.create_text_channel(**create_text_kwargs)
+        voice_channel = await interaction.guild.create_voice_channel(**create_voice_kwargs)
     except discord.Forbidden:
+        perm_hint = (
+            "**Manage Channels** ir **Manage Roles** (Manage Permissions)"
+            if is_private
+            else "**Manage Channels**"
+        )
         await interaction.followup.send(
-            "Neturiu teisės kurti kanalų. Suteikite botui **Manage Channels** teisę serverio nustatymuose.",
+            f"Neturiu teisės kurti kanalų su nurodytais leidimais. Suteikite botui {perm_hint} teises serverio nustatymuose.",
             ephemeral=True,
         )
         return
@@ -589,24 +952,22 @@ async def create_temp_channels(
         creator_mention=interaction.user.mention,
         voice_channel_id=voice_channel.id,
         timeout_min=effective_timeout,
+        allowed_members=allowed_members,
+        allowed_roles=allowed_roles,
+        is_private=is_private,
     )
-    close_view = discord.ui.View(timeout=None)
-    close_view.add_item(
-        discord.ui.Button(
-            label="Uždaryti kanalus dabar",
-            style=discord.ButtonStyle.danger,
-            custom_id="close_temp_channels",
-        )
+    welcome_msg = await text_channel.send(
+        embed=welcome_embed,
+        view=build_temp_workspace_view(),
     )
-    welcome_msg = await text_channel.send(embed=welcome_embed, view=close_view)
 
     now_ts = int(datetime.now(LOCAL_TZ).timestamp())
     async with aiosqlite.connect(DB_PATH) as db:
         await db.execute(
             """
             INSERT INTO temp_channels
-            (guild_id, name, text_channel_id, voice_channel_id, created_at, empty_since, custom_timeout_minutes, welcome_message_id)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            (guild_id, name, text_channel_id, voice_channel_id, created_at, empty_since, custom_timeout_minutes, welcome_message_id, creator_id)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 interaction.guild.id,
@@ -617,19 +978,176 @@ async def create_temp_channels(
                 now_ts,
                 custom_timeout,
                 welcome_msg.id,
+                interaction.user.id,
             ),
         )
         await db.commit()
 
     duration_label = format_duration_lt(effective_timeout)
     cat_note = f"\n• Kategorija: **{category.name}**" if category else ""
+    access_note = (
+        f"\n• Dalyviai: {format_targets_list(allowed_members, allowed_roles)}"
+        if is_private
+        else "\n• Prieiga: Visi serverio nariai"
+    )
     await interaction.followup.send(
         f"Sukurti laikini kanalai temai **{clean_title}**:{cat_note}\n"
         f"• Teksto kanalas: <#{text_channel.id}>\n"
-        f"• Balso kanalas: <#{voice_channel.id}>\n"
+        f"• Balso kanalas: <#{voice_channel.id}>{access_note}\n"
         f"• Automatinis ištrynimas po neaktyvumo (VC ir teksto kanale): po **{duration_label}**",
         ephemeral=True,
     )
+
+
+@app_commands.command(
+    name="prideti_zmones",
+    description="Prideda pasirinktus žmones arba roles į laikiną teksto ir balso kanalą",
+)
+@app_commands.describe(
+    zmones="Žmonės ir (arba) rolės, kuriuos norite pridėti (pvz.: @Jonas @Grupė)",
+    kanalas="Laikinas kanalas (jei nenurodyta, naudojamas dabartinis kanalas)",
+)
+@app_commands.guild_only()
+async def add_temp_members_command(
+    interaction: discord.Interaction,
+    zmones: str,
+    kanalas: discord.TextChannel | discord.VoiceChannel | None = None,
+):
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        await interaction.response.send_message(
+            "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+        )
+        return
+
+    target_id = kanalas.id if kanalas is not None else interaction.channel_id
+    if not target_id:
+        await interaction.response.send_message(
+            "Nepavyko nustatyti kanalo.", ephemeral=True
+        )
+        return
+
+    parsed_members, parsed_roles, unresolved = await parse_targets_from_text(
+        interaction.guild, zmones
+    )
+    if unresolved:
+        await interaction.response.send_message(
+            f"Nepavyko atpažinti šių vartotojų ar rolių: {', '.join(unresolved)}.\n"
+            "Paminėkite juos naudojant `@vartotojas` arba `@rolė`.",
+            ephemeral=True,
+        )
+        return
+
+    valid_members = [m for m in parsed_members if not m.bot]
+    valid_roles = [r for r in parsed_roles if not r.is_default()]
+    if not valid_members and not valid_roles:
+        await interaction.response.send_message(
+            "Nenurodytas nė vienas serverio narys ar rolė.", ephemeral=True
+        )
+        return
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT tc.*, COALESCE(tc.custom_timeout_minutes, gc.temp_timeout_minutes, ?) AS timeout_min
+            FROM temp_channels tc
+            LEFT JOIN guild_config gc ON tc.guild_id = gc.guild_id
+            WHERE tc.guild_id = ? AND (tc.text_channel_id = ? OR tc.voice_channel_id = ?)
+            """,
+            (DEFAULT_TEMP_TIMEOUT_MIN, interaction.guild.id, target_id, target_id),
+        ) as cursor:
+            row = await cursor.fetchone()
+
+    if not row:
+        await interaction.response.send_message(
+            "Nurodytas kanalas nėra laikinas arba jau yra uždarytas.",
+            ephemeral=True,
+        )
+        return
+
+    tc = interaction.guild.get_channel(row["text_channel_id"])
+    vc = interaction.guild.get_channel(row["voice_channel_id"])
+    if not isinstance(tc, discord.TextChannel) or not isinstance(vc, discord.VoiceChannel):
+        await interaction.response.send_message(
+            "Nepavyko rasti susietų laikinų kanalų.", ephemeral=True
+        )
+        return
+
+    if not (
+        tc.permissions_for(interaction.user).view_channel
+        or interaction.user.guild_permissions.manage_channels
+    ):
+        await interaction.response.send_message(
+            "Neturite prieigos prie šio laikino kanalo.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+
+    try:
+        all_members, all_roles, newly_added_members, newly_added_roles = (
+            await grant_temp_channel_access(
+                guild=interaction.guild,
+                text_channel=tc,
+                voice_channel=vc,
+                new_members=[interaction.user, *valid_members],
+                new_roles=valid_roles,
+                creator_id=row["creator_id"],
+            )
+        )
+    except discord.Forbidden:
+        await interaction.followup.send(
+            "Neturiu teisės keisti kanalo leidimų. Suteikite botui **Manage Channels** ir **Manage Roles** teises.",
+            ephemeral=True,
+        )
+        return
+    except Exception as exc:
+        await interaction.followup.send(
+            f"Nepavyko atnaujinti kanalo prieigos: `{exc}`",
+            ephemeral=True,
+        )
+        return
+
+    creator_obj = (
+        interaction.guild.get_member(row["creator_id"]) if row["creator_id"] else None
+    )
+    creator_mention = creator_obj.mention if creator_obj else "sukurtas kanalas"
+
+    if row["welcome_message_id"]:
+        try:
+            welcome_msg = await tc.fetch_message(row["welcome_message_id"])
+            updated_embed = build_temp_workspace_embed(
+                title=row["name"],
+                creator_mention=creator_mention,
+                voice_channel_id=vc.id,
+                timeout_min=row["timeout_min"],
+                allowed_members=all_members,
+                allowed_roles=all_roles,
+                is_private=True,
+            )
+            await welcome_msg.edit(
+                embed=updated_embed,
+                view=build_temp_workspace_view(),
+            )
+        except Exception:
+            pass
+
+    if newly_added_members or newly_added_roles:
+        added_mentions = format_targets_list(newly_added_members, newly_added_roles)
+        notice_embed = discord.Embed(
+            description=f"👥 {interaction.user.mention} suteikė prieigą prie šių kanalų: {added_mentions}",
+            color=discord.Color.blurple(),
+        )
+        await tc.send(embed=notice_embed)
+        await interaction.followup.send(
+            f"Į kanalą **{row['name']}** (<#{tc.id}>) pridėti: {added_mentions}",
+            ephemeral=True,
+        )
+    else:
+        await interaction.followup.send(
+            "Nurodyti žmonės ar rolės jau turi prieigą prie šio kanalo (kanalas apribotas tik dalyviams).",
+            ephemeral=True,
+        )
 
 
 @app_commands.command(
@@ -709,17 +1227,33 @@ async def extend_temp_channel(
     tc = interaction.guild.get_channel(row["text_channel_id"])
 
     if isinstance(tc, discord.TextChannel):
+        is_private, current_members, current_roles = get_channel_allowed_targets(
+            interaction.guild, tc
+        )
+        creator_obj = (
+            interaction.guild.get_member(row["creator_id"])
+            if row["creator_id"]
+            else None
+        )
+        creator_mention = creator_obj.mention if creator_obj else "sukurtas kanalas"
+
         if row["welcome_message_id"]:
             try:
                 welcome_msg = await tc.fetch_message(row["welcome_message_id"])
                 updated_embed = build_temp_workspace_embed(
                     title=row["name"],
-                    creator_mention="sukurtas kanalas",
+                    creator_mention=creator_mention,
                     voice_channel_id=row["voice_channel_id"],
                     timeout_min=new_timeout,
+                    allowed_members=current_members,
+                    allowed_roles=current_roles,
+                    is_private=is_private,
                     extended_by_mention=interaction.user.mention,
                 )
-                await welcome_msg.edit(embed=updated_embed)
+                await welcome_msg.edit(
+                    embed=updated_embed,
+                    view=build_temp_workspace_view(),
+                )
             except Exception:
                 pass
 
@@ -1035,6 +1569,7 @@ class MoodleBot(commands.Bot):
         super().__init__(command_prefix="!", intents=intents)
         self.tree.add_command(MoodleGroup(self))
         self.tree.add_command(create_temp_channels)
+        self.tree.add_command(add_temp_members_command)
         self.tree.add_command(extend_temp_channel)
         self.tree.add_command(ConfigGroup(self))
         self._check_lock = asyncio.Lock()
@@ -1105,13 +1640,15 @@ class MoodleBot(commands.Bot):
                     created_at INTEGER NOT NULL,
                     empty_since INTEGER,
                     custom_timeout_minutes INTEGER,
-                    welcome_message_id INTEGER
+                    welcome_message_id INTEGER,
+                    creator_id INTEGER
                 )
                 """
             )
             for col_def in (
                 "custom_timeout_minutes INTEGER",
                 "welcome_message_id INTEGER",
+                "creator_id INTEGER",
             ):
                 try:
                     await db.execute(f"ALTER TABLE temp_channels ADD COLUMN {col_def}")
@@ -1180,13 +1717,18 @@ class MoodleBot(commands.Bot):
             await interaction.response.send_message(msg, ephemeral=True)
 
     async def on_interaction(self, interaction: discord.Interaction):
-        """Apdoroja mygtuko 'Uždaryti kanalus dabar' paspaudimą."""
+        """Apdoroja interaktyvius laikino kanalo komponentus (mygtuką ir žmonių/rolių pasirinkimą)."""
         if (
-            interaction.type == discord.InteractionType.component
-            and (interaction.data or {}).get("custom_id") == "close_temp_channels"
-            and interaction.guild
-            and interaction.channel_id
+            interaction.type != discord.InteractionType.component
+            or not interaction.guild
+            or not interaction.channel_id
         ):
+            return
+
+        data = interaction.data or {}
+        custom_id = data.get("custom_id")
+
+        if custom_id == "close_temp_channels":
             async with aiosqlite.connect(DB_PATH) as db:
                 db.row_factory = aiosqlite.Row
                 async with db.execute(
@@ -1213,6 +1755,143 @@ class MoodleBot(commands.Bot):
                 row["voice_channel_id"],
                 reason=f"Rankiniu būdu uždarė {interaction.user}",
             )
+
+        elif custom_id in ("add_temp_channel_targets", "add_temp_channel_users"):
+            selected_ids = [int(v) for v in data.get("values", []) if str(v).isdigit()]
+            resolved_roles = (data.get("resolved") or {}).get("roles", {})
+
+            selected_members: list[discord.Member] = []
+            selected_roles: list[discord.Role] = []
+
+            for target_id_val in selected_ids:
+                role = (
+                    interaction.guild.get_role(target_id_val)
+                    if str(target_id_val) in resolved_roles or not resolved_roles
+                    else None
+                )
+                if role is not None:
+                    if not role.is_default():
+                        selected_roles.append(role)
+                    continue
+
+                member = interaction.guild.get_member(target_id_val)
+                if member is None:
+                    try:
+                        member = await interaction.guild.fetch_member(target_id_val)
+                    except (discord.NotFound, discord.HTTPException):
+                        member = None
+                if member is not None and not member.bot:
+                    selected_members.append(member)
+
+            if not selected_members and not selected_roles:
+                await interaction.response.send_message(
+                    "Pasirinkite bent vieną serverio narį (ne botą) arba rolę (ne `@everyone`).",
+                    ephemeral=True,
+                )
+                return
+
+            async with aiosqlite.connect(DB_PATH) as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    """
+                    SELECT tc.*, COALESCE(tc.custom_timeout_minutes, gc.temp_timeout_minutes, ?) AS timeout_min
+                    FROM temp_channels tc
+                    LEFT JOIN guild_config gc ON tc.guild_id = gc.guild_id
+                    WHERE tc.guild_id = ? AND tc.text_channel_id = ?
+                    """,
+                    (DEFAULT_TEMP_TIMEOUT_MIN, interaction.guild.id, interaction.channel_id),
+                ) as cursor:
+                    row = await cursor.fetchone()
+
+            if not row:
+                await interaction.response.send_message(
+                    "Šis kanalas nėra aktyvus laikinas kanalas.",
+                    ephemeral=True,
+                )
+                return
+
+            tc = interaction.guild.get_channel(row["text_channel_id"])
+            vc = interaction.guild.get_channel(row["voice_channel_id"])
+            if not isinstance(tc, discord.TextChannel) or not isinstance(vc, discord.VoiceChannel):
+                await interaction.response.send_message(
+                    "Nepavyko rasti susietų laikinų kanalų.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True)
+
+            actors: list[discord.Member] = []
+            if isinstance(interaction.user, discord.Member):
+                actors.append(interaction.user)
+
+            try:
+                all_members, all_roles, newly_added_members, newly_added_roles = (
+                    await grant_temp_channel_access(
+                        guild=interaction.guild,
+                        text_channel=tc,
+                        voice_channel=vc,
+                        new_members=[*actors, *selected_members],
+                        new_roles=selected_roles,
+                        creator_id=row["creator_id"],
+                    )
+                )
+            except discord.Forbidden:
+                await interaction.followup.send(
+                    "Neturiu teisės keisti kanalo leidimų. Suteikite botui **Manage Channels** ir **Manage Roles** teises.",
+                    ephemeral=True,
+                )
+                return
+            except Exception as exc:
+                await interaction.followup.send(
+                    f"Nepavyko atnaujinti kanalo prieigos: `{exc}`",
+                    ephemeral=True,
+                )
+                return
+
+            creator_obj = (
+                interaction.guild.get_member(row["creator_id"])
+                if row["creator_id"]
+                else None
+            )
+            creator_mention = creator_obj.mention if creator_obj else "sukurtas kanalas"
+
+            if interaction.message is not None:
+                try:
+                    updated_embed = build_temp_workspace_embed(
+                        title=row["name"],
+                        creator_mention=creator_mention,
+                        voice_channel_id=vc.id,
+                        timeout_min=row["timeout_min"],
+                        allowed_members=all_members,
+                        allowed_roles=all_roles,
+                        is_private=True,
+                    )
+                    await interaction.message.edit(
+                        embed=updated_embed,
+                        view=build_temp_workspace_view(),
+                    )
+                except Exception:
+                    pass
+
+            if newly_added_members or newly_added_roles:
+                added_mentions = format_targets_list(
+                    newly_added_members, newly_added_roles
+                )
+                notice_embed = discord.Embed(
+                    description=f"👥 {interaction.user.mention} suteikė prieigą prie šių kanalų: {added_mentions}",
+                    color=discord.Color.blurple(),
+                )
+                await tc.send(embed=notice_embed)
+                await interaction.followup.send(
+                    f"Pridėti: {added_mentions}",
+                    ephemeral=True,
+                )
+            else:
+                await interaction.followup.send(
+                    "Pasirinkti žmonės ar rolės jau turi prieigą prie šio kanalo.",
+                    ephemeral=True,
+                )
 
     async def on_message(self, message: discord.Message):
         """Atnaujina laikino kanalo neaktyvumo laikmatį parašius žinutę teksto kanale."""
