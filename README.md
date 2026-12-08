@@ -10,7 +10,7 @@ A **Discord bot** built with `discord.py` that automates Moodle assignment deadl
   * Provides interactive **`Aprašymas`** (*Description*) buttons for tasks that include descriptions, opening the full details privately without cluttering the channel.
   * Automatically cleans up Discord's `"pinned a message"` system notice and masks sensitive `authtoken` query parameters.
 * **Personal KTU AIS Timetable & Exam DM Reminders (`/schedule`):**
-  * **Encrypted Student Code Storage:** Links via student code (e.g., `F9691`) or full `tv_rprt2.ical1?p=...` URL and encrypts the code at rest using a keyed stream cipher with HMAC-SHA256 authentication.
+  * **Encrypted Student Code Storage:** Links via student code (e.g., `F1234`) or full `tv_rprt2.ical1?p=...` URL and encrypts the code at rest using a keyed stream cipher with HMAC-SHA256 authentication.
   * **Daily Lecture Summaries (`/schedule daily`):** Sends today's or tomorrow's classes at a chosen `HH:MM` time, including building/room formatting (e.g., `XI r. - 102 aud.`), lecturer info, free-gap indicators, and an option to skip days without classes.
   * **Final Exam Alerts (`/schedule exams`):** Tracks `Pagrindinis galutinis atsiskaitymas` events with multi-day reminders (`14, 7, 3, 1` days before), an exam-day hours-before alert, and instant notifications if the exam room or date/time changes.
   * **1 Persistent Message Principle:** Daily schedule cards and exam alerts are sent as standard non-dismissible DMs in two dedicated slots (1 for schedule, 1 for exams); the previous message in that category is automatically deleted before sending a new one.
