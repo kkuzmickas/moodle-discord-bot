@@ -1,6 +1,6 @@
 # Privacy Policy
 
-**Last Updated:** December 7, 2026
+**Last Updated:** December 8, 2026
 
 This Privacy Policy explains how this Discord bot ("the Bot", "we", "our") collects, uses, stores, and protects information when you invite or interact with it on Discord.
 
@@ -8,23 +8,27 @@ This Privacy Policy explains how this Discord bot ("the Bot", "we", "our") colle
 
 ## 1. Information We Collect
 
-To provide Moodle deadline notifications and temporary channel management, the Bot stores only the minimum data necessary for its features to function:
+To provide Moodle deadline boards, personal KTU timetable reminders, and temporary channel management, the Bot stores only the minimum data necessary for its features to function:
 
 * **Discord Identifiers:**
   * Server (Guild) IDs
   * Text, Voice, and Category Channel IDs
-  * Role IDs (for permission overrides and `/config role` access control)
-  * User IDs (specifically temporary channel creators and users granted access to private temporary channels)
-  * Message IDs (specifically the Bot's own control panel messages inside temporary channels)
-* **User-Provided Configuration & Content:**
-  * Moodle `.ics` calendar export URLs (which may contain a Moodle authentication token) and custom feed names provided via `/moodle prideti`.
-  * Custom reminder intervals (e.g., `7, 3, 1` days), temporary channel names, inactivity timeouts, and custom Bot status text.
+  * Role IDs (for private temporary channel permission overrides and `/config role` access control)
+  * User IDs (specifically temporary channel creators, users granted access to private temporary channels, and users who voluntarily link a personal KTU timetable via `/schedule link`)
+  * Message IDs (specifically temporary channel control panel messages, shared pinned Moodle deadline board messages per channel, and the IDs of the Bot's latest persistent schedule and exam Direct Messages per user)
+* **User-Provided Configuration & Encrypted Credentials:**
+  * **Moodle Calendar Feeds:** Moodle `.ics` export URLs (which may contain a Moodle `authtoken`) and custom feed names provided via `/moodle add`.
+  * **Personal KTU Student Code:** Your KTU student code (or `.ics` URL parameter) submitted via `/schedule link`. The extracted code is **immediately encrypted** using a keyed stream cipher with HMAC-SHA256 authentication before being written to the database and is never stored in plaintext.
+  * **Personal Schedule Preferences:** Daily summary delivery time, today/tomorrow preference, skip-empty-days setting, final exam reminder intervals (`days_before`, `hours_before`), and room/time change tracking preferences configured via `/schedule daily` and `/schedule exams`.
+  * **Server & Channel Settings:** Custom reminder intervals, temporary channel names, inactivity timeouts, management role assignments, and custom Bot status text configured via `/add`, `/extend`, and `/config`.
 * **Calendar Event Metadata:**
-  * Event UIDs, titles, course categories, and deadline timestamps parsed from configured `.ics` feeds to prevent duplicate notifications and provide course name autocomplete.
+  * **Moodle `.ics` Metadata:** Event UIDs, titles, descriptions (cached for the top 3 pinned deadlines to power interactive description buttons), course categories (for `/add` name autocomplete), and deadline timestamps.
+  * **KTU AIS Exam Snapshots:** Upcoming final exam (`Pagrindinis galutinis atsiskaitymas`) UIDs, titles, start timestamps, and formatted room/building locations stored to detect schedule/room changes and prevent duplicate DM alerts. Daily class schedules are fetched on demand in memory and are **not** permanently stored in the database.
 
 ### What We Do **Not** Collect
-* We do **not** read, log, or store the content of user messages in any channel (the Bot does not use the `Message Content` privileged intent; it only detects message timestamps in active temporary text channels to reset the inactivity timer).
+* We do **not** read, log, or store the content of user messages in any channel (the Bot operates using `Intents.default()` without the `Message Content`, `Server Members`, or `Presence` privileged intents; it only detects message timestamps in active temporary text channels to reset the inactivity timer).
 * We do **not** record voice audio or track voice activity outside of checking whether human participants are present in temporary voice channels.
+* We do **not** log plaintext KTU student codes or Moodle `authtoken` parameters (all secrets are redacted as `***` in diagnostic logs).
 * We do **not** collect real names, email addresses, IP addresses, or Discord passwords.
 
 ---
@@ -32,33 +36,36 @@ To provide Moodle deadline notifications and temporary channel management, the B
 ## 2. How We Use Information
 
 The collected data is used strictly to:
-1. Periodically fetch configured Moodle `.ics` calendars and post deadline reminder embeds to designated Discord channels.
-2. Create, manage permissions for, and automatically delete temporary text and voice channels after periods of inactivity.
-3. Persist server-specific settings (default timeouts, categories, allowed configuration roles, and custom status messages) across Bot restarts.
+1. Periodically fetch configured Moodle `.ics` calendars and maintain a single shared pinned board (showing the 3 nearest deadlines) per designated Discord channel.
+2. Fetch your personal KTU AIS timetable on schedule to deliver daily lecture summaries and final exam reminders or room/time change alerts via Direct Messages, maintaining one persistent message per category by deleting the previous message before sending a new one.
+3. Create, manage permissions for (including private user and role access), and automatically delete temporary text and voice channels after periods of inactivity.
+4. Persist server-specific settings and maintain diagnostic logs (`/config logs`) across Bot restarts.
 
 ---
 
-## 3. Data Storage and Security
+## 3. Data Storage, Encryption, and Security
 
-* **Storage Location:** All persistent data is stored locally in an SQLite database (`moodle_bot.db`) on the host server where the Bot is deployed.
-* **Token Masking:** Moodle `.ics` URLs containing `authtoken` parameters are masked when displayed in Discord via `/moodle sarasas`.
-* **No Third-Party Sharing:** We do not sell, rent, trade, or share your data with any third parties, advertisers, or analytics services. Network requests are made solely to Discord's API and the `.ics` URLs explicitly configured by server users.
+* **Storage Location:** All persistent data is stored locally in an SQLite database (`moodle_bot.db`) and a rotating diagnostic log file (`bot.log`) on the host server where the Bot is deployed.
+* **Encryption at Rest:** Personal KTU student codes are encrypted at rest using a unique random nonce and HMAC-SHA256 authentication derived from the server's `TIMETABLE_SECRET_KEY`.
+* **Secret & Token Redaction:** Moodle `authtoken` parameters and KTU student codes (`p=`) are automatically masked (`***`) in Discord outputs (`/moodle list`) and internal logs (`/config logs`).
+* **No Third-Party Sharing:** We do not sell, rent, trade, or share your data with any third parties, advertisers, or analytics services. External network requests are made solely to Discord's API, user-configured Moodle `.ics` URLs, and KTU AIS (`uais.cr.ktu.lt`) for users who link their timetable.
 
 ---
 
 ## 4. Data Retention and Deletion
 
+* **Personal KTU Timetable (`/schedule unlink`):** Running `/schedule unlink` immediately and permanently deletes your encrypted student code, schedule preferences, exam snapshots, and notification history from the database, and attempts to delete the Bot's last persistent schedule and exam messages from your DMs.
 * **Temporary Channels:** Records associated with temporary text and voice channels are deleted from the database immediately when the channels are closed manually or automatically removed due to inactivity.
-* **Moodle Feeds:** Running `/moodle istrinti` immediately removes the corresponding `.ics` URL and its notification history from the database.
-* **Server Removal:** If you wish to have all data associated with your Discord server permanently deleted, please remove the Bot from your server and contact the Bot administrator/host.
+* **Moodle Feeds (`/moodle remove`):** Running `/moodle remove` immediately deletes the corresponding `.ics` URL and its notification history from the database (and unpins the shared board if no feeds remain in that channel).
+* **Server Removal:** If you wish to have all data associated with your Discord server permanently deleted, remove the Bot from your server and contact the Bot administrator/host.
 
 ---
 
 ## 5. Your Rights and Choices
 
-* You can view configured feeds and server settings at any time using `/moodle sarasas` and `/config perziura`.
-* You can remove any Moodle calendar feed you added using `/moodle istrinti`.
-* Server administrators can revoke the Bot's access at any time by kicking or banning the Bot from their Discord server.
+* You can view or remove configured server Moodle feeds at any time using `/moodle list` and `/moodle remove`.
+* You can view your personal timetable settings or permanently erase all your personal timetable data at any time using `/schedule status` and `/schedule unlink`.
+* Server administrators can inspect or update server settings using `/config view` or revoke the Bot's access at any time by kicking or banning the Bot from their server.
 
 ---
 
