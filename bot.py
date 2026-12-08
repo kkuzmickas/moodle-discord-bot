@@ -3204,7 +3204,7 @@ class MoodleBot(commands.Bot):
         intents.members = True
         intents.guilds = True
         intents.voice_states = True
-        super().__init__(command_prefix="!", intents=intents)
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
 
     async def init_db(self):
         db_dir = os.path.dirname(DB_PATH)
