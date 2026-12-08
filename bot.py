@@ -850,7 +850,9 @@ async def fetch_and_parse_ktu_timetable(student_code: str) -> list[dict]:
     try:
         cal = Calendar.from_ical(raw_bytes)
     except Exception as exc:
-        raise RuntimeError(f"Neteisingas kalendoriaus formatas: {redact_secret(str(exc), student_code)}") from None
+        raise RuntimeError(
+            f"Neteisingas kalendoriaus formatas: {redact_secret(str(exc), student_code)}"
+        ) from None
 
     events: list[dict] = []
     for component in cal.walk():
@@ -960,7 +962,6 @@ class LinkTimetableModal(discord.ui.Modal, title="Link Personal KTU Timetable"):
                 """,
                 (interaction.user.id, encrypted_code, int(now.timestamp())),
             )
-            # Išsaugome pradinius egzaminų duomenis, kad pokyčių sekimas nesiųstų senų pranešimų
             for ex in upcoming_exams:
                 await db.execute(
                     """
@@ -1288,7 +1289,7 @@ class ScheduleGroup(app_commands.Group):
 
     @app_commands.command(
         name="view",
-        description="View your classes or final exams right now",
+        description="View your classes or final exams right now (replaces previous DM card)",
     )
     @app_commands.describe(day="Select which schedule view to display")
     @app_commands.choices(
@@ -1314,7 +1315,8 @@ class ScheduleGroup(app_commands.Group):
             )
             return
 
-        await interaction.response.defer(ephemeral=True)
+        in_dm = interaction.guild is None
+        await interaction.response.defer(ephemeral=not in_dm)
 
         try:
             student_code = decrypt_student_code(row["encrypted_code"])
@@ -1332,14 +1334,31 @@ class ScheduleGroup(app_commands.Group):
                 ev for ev in events if ev["is_final_exam"] and ev["end"] > now
             ]
             embed = build_final_exams_embed(upcoming_exams, now)
-            await interaction.followup.send(embed=embed, ephemeral=True)
-            return
+            category = "exam"
+            guild_ack = "Final exams list sent to your DMs (previous exam message replaced)."
+        else:
+            is_tomorrow = day == "tomorrow"
+            target_date = (now + timedelta(days=1)).date() if is_tomorrow else now.date()
+            day_events = [ev for ev in events if ev["start"].date() == target_date]
+            embed = build_daily_schedule_embed(target_date, day_events, is_tomorrow, now)
+            category = "schedule"
+            guild_ack = "Timetable sent to your DMs (previous schedule message replaced)."
 
-        is_tomorrow = day == "tomorrow"
-        target_date = (now + timedelta(days=1)).date() if is_tomorrow else now.date()
-        day_events = [ev for ev in events if ev["start"].date() == target_date]
-        embed = build_daily_schedule_embed(target_date, day_events, is_tomorrow, now)
-        await interaction.followup.send(embed=embed, ephemeral=True)
+        sent = await self.bot.send_persistent_user_dm(
+            interaction.user,
+            category=category,
+            embed=embed,
+            interaction=interaction if in_dm else None,
+        )
+
+        if not in_dm:
+            if sent is not None:
+                await interaction.followup.send(guild_ack, ephemeral=True)
+            else:
+                await interaction.followup.send(
+                    "Could not send DM. Please enable Direct Messages from server members.",
+                    ephemeral=True,
+                )
 
     @app_commands.command(
         name="status",
@@ -1402,11 +1421,24 @@ class ScheduleGroup(app_commands.Group):
     )
     async def unlink_schedule(self, interaction: discord.Interaction):
         async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute(
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT last_schedule_msg_id, last_exam_msg_id FROM user_schedules WHERE user_id = ?",
+                (interaction.user.id,),
+            ) as cursor:
+                existing = await cursor.fetchone()
+
+            if not existing:
+                await interaction.response.send_message(
+                    "No linked KTU timetable found for your account.",
+                    ephemeral=True,
+                )
+                return
+
+            await db.execute(
                 "DELETE FROM user_schedules WHERE user_id = ?",
                 (interaction.user.id,),
             )
-            deleted = cursor.rowcount
             await db.execute(
                 "DELETE FROM user_exam_snapshots WHERE user_id = ?",
                 (interaction.user.id,),
@@ -1417,12 +1449,17 @@ class ScheduleGroup(app_commands.Group):
             )
             await db.commit()
 
-        if deleted == 0:
-            await interaction.response.send_message(
-                "No linked KTU timetable found for your account.",
-                ephemeral=True,
-            )
-            return
+        # Išvalome paskutines nuolatines žinutes iš DM, jei jos dar yra
+        try:
+            dm_channel = interaction.user.dm_channel or await interaction.user.create_dm()
+            for msg_id in (existing["last_schedule_msg_id"], existing["last_exam_msg_id"]):
+                if msg_id:
+                    try:
+                        await dm_channel.get_partial_message(msg_id).delete()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
 
         logger.info(
             "Naudotojas %s (%s) ištrynė savo asmeninio tvarkaraščio duomenis (/schedule unlink)",
@@ -2927,10 +2964,21 @@ class MoodleBot(commands.Bot):
                     exam_alert_days TEXT NOT NULL DEFAULT '14,7,3,1',
                     exam_hours_before INTEGER NOT NULL DEFAULT 2,
                     track_exam_changes INTEGER NOT NULL DEFAULT 1,
+                    last_schedule_msg_id INTEGER,
+                    last_exam_msg_id INTEGER,
                     updated_at INTEGER NOT NULL
                 )
                 """
             )
+            for col_def in (
+                "last_schedule_msg_id INTEGER",
+                "last_exam_msg_id INTEGER",
+            ):
+                try:
+                    await db.execute(f"ALTER TABLE user_schedules ADD COLUMN {col_def}")
+                except aiosqlite.OperationalError:
+                    pass
+
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS user_exam_snapshots (
@@ -3603,6 +3651,97 @@ class MoodleBot(commands.Bot):
     async def before_cleanup_temp_channels(self):
         await self.wait_until_ready()
 
+    async def send_persistent_user_dm(
+        self,
+        user: discord.abc.User,
+        category: str,
+        *,
+        embed: discord.Embed | None = None,
+        embeds: list[discord.Embed] | None = None,
+        interaction: discord.Interaction | None = None,
+    ) -> discord.Message | None:
+        """
+        Išlaiko tik 1 nuolatinę (non-dismissible) žinutę vartotojo DM pagal kategoriją ('schedule' arba 'exam'):
+        prieš siųsdamas naują žinutę, ištrina ankstesnę tos pačios kategorijos žinutę.
+        """
+        col_name = "last_schedule_msg_id" if category == "schedule" else "last_exam_msg_id"
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            async with db.execute(
+                f"SELECT {col_name} FROM user_schedules WHERE user_id = ?",
+                (user.id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+            old_msg_id = row[0] if row else None
+
+        try:
+            dm_channel = user.dm_channel or await user.create_dm()
+        except Exception as exc:
+            logger.warning("Nepavyko atidaryti DM kanalo naudotojui %s (%s): %s", user, user.id, exc)
+            return None
+
+        if old_msg_id:
+            try:
+                await dm_channel.get_partial_message(old_msg_id).delete()
+                logger.debug(
+                    "Ištrinta ankstesnė nuolatinė '%s' DM žinutė (%s) naudotojui %s (%s)",
+                    category,
+                    old_msg_id,
+                    user,
+                    user.id,
+                )
+            except discord.NotFound:
+                pass
+            except Exception as exc:
+                logger.debug(
+                    "Nepavyko ištrinti ankstesnės '%s' DM žinutės (%s) naudotojui %s: %s",
+                    category,
+                    old_msg_id,
+                    user.id,
+                    exc,
+                )
+
+        send_kwargs: dict = {}
+        if embeds is not None:
+            send_kwargs["embeds"] = embeds
+        elif embed is not None:
+            send_kwargs["embed"] = embed
+
+        try:
+            if interaction is not None and interaction.guild is None:
+                new_msg = await interaction.followup.send(
+                    **send_kwargs,
+                    ephemeral=False,
+                    wait=True,
+                )
+            else:
+                new_msg = await dm_channel.send(**send_kwargs)
+        except discord.Forbidden:
+            logger.warning(
+                "Negalima išsiųsti DM naudotojui %s (%s) — išjungtos asmeninės žinutės",
+                user,
+                user.id,
+            )
+            return None
+        except Exception as exc:
+            logger.error(
+                "Klaida siunčiant nuolatinę '%s' DM žinutę naudotojui %s (%s): %s",
+                category,
+                user,
+                user.id,
+                exc,
+            )
+            return None
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                f"UPDATE user_schedules SET {col_name} = ? WHERE user_id = ?",
+                (new_msg.id, user.id),
+            )
+            await db.commit()
+
+        return new_msg
+
     @tasks.loop(minutes=1)
     async def process_personal_schedules(self):
         """Kas minutę tikrina asmenines dienos santraukas bei egzaminų priminimus (DM)."""
@@ -3626,7 +3765,6 @@ class MoodleBot(commands.Bot):
                         and row["daily_time"] == current_hhmm
                         and row["last_daily_sent_date"] != today_str
                     )
-                    # Egzaminus tikriname kas 15 min., kad nepražiopsotume valandinių priminimų ir auditorijų pokyčių
                     need_exams = row["exam_enabled"] == 1 and (now.minute % 15 == 0)
 
                     if not need_daily and not need_exams:
@@ -3651,7 +3789,7 @@ class MoodleBot(commands.Bot):
                             logger.warning("Nepavyko rasti Discord naudotojo %s: %s", user_id, exc)
                             continue
 
-                    # 1. Dienos paskaitų santrauka
+                    # 1. Dienos paskaitų santrauka (1 nuolatinė žinutė)
                     if need_daily:
                         is_tomorrow = row["daily_target"] == "tomorrow"
                         target_date = (now + timedelta(days=1)).date() if is_tomorrow else now.date()
@@ -3667,25 +3805,16 @@ class MoodleBot(commands.Bot):
                             embed = build_daily_schedule_embed(
                                 target_date, day_events, is_tomorrow, now
                             )
-                            try:
-                                await discord_user.send(embed=embed)
+                            sent = await self.send_persistent_user_dm(
+                                discord_user,
+                                category="schedule",
+                                embed=embed,
+                            )
+                            if sent is not None:
                                 logger.info(
-                                    "Išsiųsta dienos tvarkaraščio santrauka į DM naudotojui %s (%s)",
+                                    "Atnaujinta nuolatinė dienos tvarkaraščio DM žinutė naudotojui %s (%s)",
                                     discord_user,
                                     user_id,
-                                )
-                            except discord.Forbidden:
-                                logger.warning(
-                                    "Negalima išsiųsti DM naudotojui %s (%s) — išjungtos asmeninės žinutės",
-                                    discord_user,
-                                    user_id,
-                                )
-                            except Exception as exc:
-                                logger.error(
-                                    "Klaida siunčiant dienos santrauką naudotojui %s (%s): %s",
-                                    discord_user,
-                                    user_id,
-                                    exc,
                                 )
 
                         await db.execute(
@@ -3694,13 +3823,16 @@ class MoodleBot(commands.Bot):
                         )
                         await db.commit()
 
-                    # 2. Pagrindiniai galutiniai atsiskaitymai
+                    # 2. Pagrindiniai galutiniai atsiskaitymai (1 nuolatinė žinutė)
                     if need_exams:
                         upcoming_exams = [
                             ev for ev in events if ev["is_final_exam"] and ev["start"] > now
                         ]
                         alert_days_list = parse_days_list(row["exam_alert_days"])
                         hours_before = row["exam_hours_before"]
+
+                        exam_embeds_to_send: list[discord.Embed] = []
+                        pending_exam_notifs: list[tuple[str, str, int]] = []
 
                         for ex in upcoming_exams:
                             start_ts = int(ex["start"].timestamp())
@@ -3745,20 +3877,7 @@ class MoodleBot(commands.Bot):
                                         timestamp=now,
                                     )
                                     change_embed.set_footer(text="Pagrindinis galutinis atsiskaitymas • KTU AIS")
-                                    try:
-                                        await discord_user.send(embed=change_embed)
-                                        logger.info(
-                                            "Išsiųstas egzamino pokyčio pranešimas į DM naudotojui %s (%s): %s",
-                                            discord_user,
-                                            user_id,
-                                            ex["summary"],
-                                        )
-                                    except Exception as exc:
-                                        logger.warning(
-                                            "Nepavyko išsiųsti egzamino pokyčio DM naudotojui %s: %s",
-                                            user_id,
-                                            exc,
-                                        )
+                                    exam_embeds_to_send.append(change_embed)
 
                                     await db.execute(
                                         """
@@ -3807,31 +3926,8 @@ class MoodleBot(commands.Bot):
                                             inline=True,
                                         )
                                     ex_embed.set_footer(text="Pagrindinis galutinis atsiskaitymas • KTU AIS")
-
-                                    try:
-                                        await discord_user.send(embed=ex_embed)
-                                        await db.execute(
-                                            """
-                                            INSERT INTO user_exam_notifications
-                                            (user_id, event_uid, alert_type, start_ts)
-                                            VALUES (?, ?, ?, ?)
-                                            """,
-                                            (user_id, ex["uid"], alert_key, start_ts),
-                                        )
-                                        await db.commit()
-                                        logger.info(
-                                            "Išsiųstas egzamino priminimas (%s) į DM naudotojui %s (%s): %s",
-                                            alert_key,
-                                            discord_user,
-                                            user_id,
-                                            ex["summary"],
-                                        )
-                                    except Exception as exc:
-                                        logger.warning(
-                                            "Nepavyko išsiųsti egzamino priminimo DM naudotojui %s: %s",
-                                            user_id,
-                                            exc,
-                                        )
+                                    exam_embeds_to_send.append(ex_embed)
+                                    pending_exam_notifs.append((ex["uid"], alert_key, start_ts))
 
                             # 2c. Papildomas priminimas likus N valandų iki egzamino
                             seconds_left = (ex["start"] - now).total_seconds()
@@ -3863,30 +3959,32 @@ class MoodleBot(commands.Bot):
                                         inline=True,
                                     )
                                     soon_embed.set_footer(text="Pagrindinis galutinis atsiskaitymas • KTU AIS")
+                                    exam_embeds_to_send.append(soon_embed)
+                                    pending_exam_notifs.append((ex["uid"], alert_key, start_ts))
 
-                                    try:
-                                        await discord_user.send(embed=soon_embed)
-                                        await db.execute(
-                                            """
-                                            INSERT INTO user_exam_notifications
-                                            (user_id, event_uid, alert_type, start_ts)
-                                            VALUES (?, ?, ?, ?)
-                                            """,
-                                            (user_id, ex["uid"], alert_key, start_ts),
-                                        )
-                                        await db.commit()
-                                        logger.info(
-                                            "Išsiųstas valandinis egzamino priminimas (%s) naudotojui %s (%s)",
-                                            alert_key,
-                                            discord_user,
-                                            user_id,
-                                        )
-                                    except Exception as exc:
-                                        logger.warning(
-                                            "Nepavyko išsiųsti valandinio egzamino priminimo naudotojui %s: %s",
-                                            user_id,
-                                            exc,
-                                        )
+                        if exam_embeds_to_send:
+                            sent = await self.send_persistent_user_dm(
+                                discord_user,
+                                category="exam",
+                                embeds=exam_embeds_to_send[:10],
+                            )
+                            if sent is not None:
+                                for uid_val, alert_key, start_ts_val in pending_exam_notifs:
+                                    await db.execute(
+                                        """
+                                        INSERT OR IGNORE INTO user_exam_notifications
+                                        (user_id, event_uid, alert_type, start_ts)
+                                        VALUES (?, ?, ?, ?)
+                                        """,
+                                        (user_id, uid_val, alert_key, start_ts_val),
+                                    )
+                                await db.commit()
+                                logger.info(
+                                    "Atnaujinta nuolatinė egzaminų DM žinutė naudotojui %s (%s) [kortelių: %d]",
+                                    discord_user,
+                                    user_id,
+                                    len(exam_embeds_to_send[:10]),
+                                )
 
     @process_personal_schedules.before_loop
     async def before_process_personal_schedules(self):
