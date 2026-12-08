@@ -1,5 +1,8 @@
 import asyncio
+import base64
 from collections import deque
+import hashlib
+import hmac
 import html
 import io
 import json
@@ -8,8 +11,9 @@ from logging.handlers import RotatingFileHandler
 import math
 import os
 import re
+import secrets
 import sys
-from datetime import datetime
+from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
 
@@ -24,6 +28,7 @@ from icalendar import Calendar
 load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
+TIMETABLE_SECRET_KEY = os.getenv("TIMETABLE_SECRET_KEY", "")
 DB_PATH = os.getenv("DB_PATH", "/app/data/moodle_bot.db")
 LOG_FILE_PATH = os.getenv(
     "LOG_FILE_PATH", os.path.join(os.path.dirname(DB_PATH) or ".", "bot.log")
@@ -33,6 +38,7 @@ CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))
 DEFAULT_TEMP_TIMEOUT_MIN = 30
 MAX_TEMP_TIMEOUT_MIN = 14 * 24 * 60  # 14 dienų (20160 min.)
 LOCAL_TZ = ZoneInfo(os.getenv("TZ", "Europe/Vilnius"))
+KTU_TIMETABLE_URL_TEMPLATE = "https://uais.cr.ktu.lt/ktuis/tv_rprt2.ical1?p={code}&t=basic.ics"
 
 
 class TzFormatter(logging.Formatter):
@@ -81,7 +87,6 @@ logger.propagate = False
 logger.addHandler(console_handler)
 logger.addHandler(memory_log_handler)
 
-# Prijungiame ir discord.py svarbius įspėjimus/klaidas į tą patį žurnalą
 discord_logger = logging.getLogger("discord")
 discord_logger.setLevel(logging.WARNING)
 discord_logger.addHandler(console_handler)
@@ -125,6 +130,85 @@ def setup_file_logging():
         logger.warning("Nepavyko sukonfigūruoti failinio žurnalo (%s): %s", LOG_FILE_PATH, exc)
 
 
+def _get_cipher_key() -> bytes:
+    """Išveda 32 baitų šifravimo raktą iš TIMETABLE_SECRET_KEY arba DISCORD_TOKEN."""
+    seed = (TIMETABLE_SECRET_KEY or DISCORD_TOKEN or "fallback-local-key").encode("utf-8")
+    return hashlib.sha256(b"ktu-student-code-encryption-v1:" + seed).digest()
+
+
+def encrypt_student_code(plain_code: str) -> str:
+    """Užšifruoja studento kodą su atsitiktiniu nonce ir HMAC-SHA256 autentifikacija."""
+    key = _get_cipher_key()
+    enc_key = hmac.new(key, b"enc", hashlib.sha256).digest()
+    mac_key = hmac.new(key, b"mac", hashlib.sha256).digest()
+
+    nonce = secrets.token_bytes(16)
+    plaintext = plain_code.encode("utf-8")
+
+    keystream = bytearray()
+    counter = 0
+    while len(keystream) < len(plaintext):
+        block = hmac.new(enc_key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        keystream.extend(block)
+        counter += 1
+
+    ciphertext = bytes(a ^ b for a, b in zip(plaintext, keystream[: len(plaintext)]))
+    tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(nonce + tag + ciphertext).decode("ascii")
+
+
+def decrypt_student_code(token: str) -> str:
+    """Dešifruoja studento kodą operatyviojoje atmintyje."""
+    key = _get_cipher_key()
+    enc_key = hmac.new(key, b"enc", hashlib.sha256).digest()
+    mac_key = hmac.new(key, b"mac", hashlib.sha256).digest()
+
+    raw = base64.urlsafe_b64decode(token.encode("ascii"))
+    if len(raw) < 48:
+        raise ValueError("Pažeistas užšifruoto studento kodo formatas.")
+
+    nonce = raw[:16]
+    tag = raw[16:48]
+    ciphertext = raw[48:]
+
+    expected_tag = hmac.new(mac_key, nonce + ciphertext, hashlib.sha256).digest()
+    if not hmac.compare_digest(tag, expected_tag):
+        raise ValueError("Nepavyko patikrinti užšifruoto studento kodo parašo.")
+
+    keystream = bytearray()
+    counter = 0
+    while len(keystream) < len(ciphertext):
+        block = hmac.new(enc_key, nonce + counter.to_bytes(4, "big"), hashlib.sha256).digest()
+        keystream.extend(block)
+        counter += 1
+
+    plaintext = bytes(a ^ b for a, b in zip(ciphertext, keystream[: len(ciphertext)]))
+    return plaintext.decode("utf-8")
+
+
+def extract_ktu_student_code(raw_input: str) -> str | None:
+    """
+    Iš vartotojo įvesties (studento kodo pvz. 'F9691' arba pilnos KTU AIS nuorodos)
+    ištraukia ir patikrina studento kodą.
+    """
+    text = raw_input.strip()
+    if not text:
+        return None
+
+    if "://" in text or "tv_rprt2" in text or "p=" in text:
+        parsed = urlparse(text if "://" in text else f"https://{text.lstrip('/')}")
+        qs = parse_qs(parsed.query)
+        p_vals = qs.get("p")
+        if p_vals and p_vals[0].strip():
+            text = p_vals[0].strip()
+        else:
+            return None
+
+    if re.fullmatch(r"[A-Za-z0-9_-]{3,24}", text):
+        return text
+    return None
+
+
 def fmt_guild(guild: discord.Guild | None, guild_id: int | None = None) -> str:
     """Suformatuoja serverio identifikatorių žurnalo įrašams."""
     if guild is not None:
@@ -135,12 +219,22 @@ def fmt_guild(guild: discord.Guild | None, guild_id: int | None = None) -> str:
 
 
 def mask_url(url: str) -> str:
-    """Paslepia authtoken parametrą rodant nuorodą sąraše ar žurnaluose."""
-    return re.sub(r"(authtoken=)[^&]+", r"\1***", url)
+    """Paslepia authtoken ir studento kodo (p) parametrus rodant nuorodą žurnaluose."""
+    masked = re.sub(r"(authtoken=)[^&]+", r"\1***", url)
+    masked = re.sub(r"([?&]p=)[^&]+", r"\1***", masked)
+    return masked
+
+
+def redact_secret(text: str, secret: str | None) -> str:
+    """Pašalina studento kodą iš klaidos pranešimų prieš įrašant į žurnalą ar rodant vartotojui."""
+    result = mask_url(text)
+    if secret:
+        result = result.replace(secret, "***")
+    return result
 
 
 def clean_ics_description(raw: str) -> str:
-    """Išvalo HTML žymes ir perteklinius tarpus iš Moodle užduoties aprašymo."""
+    """Išvalo HTML žymes ir perteklinius tarpus iš aprašymo."""
     if not raw:
         return ""
     text = html.unescape(raw)
@@ -152,11 +246,145 @@ def clean_ics_description(raw: str) -> str:
     return cleaned.strip()
 
 
+KTU_BUILDING_ROMAN_MAP = {
+    "pirmieji": "I",
+    "antrieji": "II",
+    "tretieji": "III",
+    "ketvirtieji": "IV",
+    "penktieji": "V",
+    "šeštieji": "VI",
+    "septintieji": "VII",
+    "aštuntieji": "VIII",
+    "devintieji": "IX",
+    "dešimtieji": "X",
+    "vienuoliktieji": "XI",
+    "dvyliktieji": "XII",
+    "tryliktieji": "XIII",
+    "keturioliktieji": "XIV",
+    "penkioliktieji": "XV",
+    "šešioliktieji": "XVI",
+    "septynioliktieji": "XVII",
+    "aštuonioliktieji": "XVIII",
+    "devynioliktieji": "XIX",
+    "dvidešimtieji": "XX",
+}
+
+
+def _int_to_roman(num: int) -> str:
+    vals = [
+        (1000, "M"), (900, "CM"), (500, "D"), (400, "CD"),
+        (100, "C"), (90, "XC"), (50, "L"), (40, "XL"),
+        (10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I"),
+    ]
+    out = []
+    for v, sym in vals:
+        while num >= v:
+            out.append(sym)
+            num -= v
+    return "".join(out)
+
+
+def format_ktu_location(raw_location: str) -> str:
+    """
+    Suformatuoja KTU AIS vietą į '{rumai} r. - {auditorija} aud.', pvz. 'XI r. - 102 aud.'.
+    """
+    if not raw_location or not raw_location.strip():
+        return "Vieta nenurodyta"
+
+    cleaned = raw_location.replace("\\;", ";").replace("\\,", ",").strip()
+    parts = [p.strip() for p in cleaned.split(";") if p.strip()]
+    first_part = parts[0] if parts else cleaned
+
+    room_match = re.sub(
+        r"^(?:amfiteatrinė\s+auditorija|auditorija|kompiuterių\s+klasė|laboratorija|seminarų\s+kambarys|kabinetas|aud\.?)\s*",
+        "",
+        first_part,
+        flags=re.IGNORECASE,
+    ).strip()
+
+    building_roman: str | None = None
+    word_match = re.search(r"\b([a-ząčęėįšųūž]+)\s+rūmai\b", cleaned, flags=re.IGNORECASE)
+    if word_match:
+        word_lower = word_match.group(1).lower()
+        if word_lower in KTU_BUILDING_ROMAN_MAP:
+            building_roman = KTU_BUILDING_ROMAN_MAP[word_lower]
+        elif re.fullmatch(r"[ivx]+", word_lower):
+            building_roman = word_lower.upper()
+
+    if building_roman is None:
+        num_match = re.search(r"\b(\d+)\s*(?:-?\s*ieji)?\s+rūmai\b", cleaned, flags=re.IGNORECASE)
+        if num_match:
+            val = int(num_match.group(1))
+            if 1 <= val <= 50:
+                building_roman = _int_to_roman(val)
+
+    if building_roman and room_match:
+        return f"{building_roman} r. - {room_match} aud."
+    if room_match and room_match != first_part:
+        return f"{room_match} aud."
+    if building_roman:
+        return f"{building_roman} r."
+    return first_part
+
+
+def parse_ktu_description(raw_desc: str) -> tuple[str, str]:
+    """
+    Iš KTU AIS DESCRIPTION lauko grąžina (užsiėmimo_rūšis, dėstytojas).
+    Pvz.: ('Teorinės paskaitos', 'EIDUKYNAS Darius')
+    """
+    cleaned = clean_ics_description(raw_desc).replace("\\;", ";").replace("\\,", ",")
+    if not cleaned:
+        return "Užsiėmimas", ""
+
+    lines = [line.strip() for line in cleaned.splitlines() if line.strip()]
+    activity_type = lines[0]
+    teachers: list[str] = []
+
+    collect_next = False
+    for line in lines[1:]:
+        if line.lower().startswith("dėstytojas"):
+            after_colon = line.split(":", 1)[1].strip() if ":" in line else ""
+            if after_colon:
+                teachers.append(after_colon)
+                collect_next = False
+            else:
+                collect_next = True
+        elif collect_next:
+            teachers.append(line)
+            collect_next = False
+
+    teacher_str = "; ".join(t.strip(" ;,") for t in teachers if t.strip(" ;,"))
+    teacher_str = re.sub(r"\s*;\s*", ", ", teacher_str)
+    return activity_type, teacher_str
+
+
+def get_activity_badge(activity_type: str) -> str:
+    """Grąžina vizualų indikatorių pagal KTU užsiėmimo rūšį."""
+    lowered = activity_type.lower()
+    if "pagrindinis galutinis atsiskaitymas" in lowered:
+        return "🟡"
+    if "teorin" in lowered:
+        return "🔴"
+    if "pratyb" in lowered:
+        return "🔵"
+    if "laboratorin" in lowered:
+        return "🟢"
+    return "📘"
+
+
 def parse_days_list(raw: str) -> list[int]:
     """Iš teksto '7, 3, 1' grąžina surikiuotą unikalių dienų sąrašą [7, 3, 1]."""
     parts = [p.strip() for p in raw.split(",") if p.strip()]
     days = sorted({int(p) for p in parts if p.isdigit() and int(p) >= 0}, reverse=True)
     return days
+
+
+def parse_hhmm(raw: str) -> str | None:
+    """Patikrina ir normalizuoja laiką į 'HH:MM' formatą (pvz. '7:30' -> '07:30')."""
+    match = re.fullmatch(r"([01]?\d|2[0-3]):([0-5]\d)", raw.strip())
+    if not match:
+        return None
+    return f"{int(match.group(1)):02d}:{int(match.group(2)):02d}"
 
 
 def slugify_channel_name(name: str) -> str:
@@ -603,6 +831,64 @@ async def fetch_and_parse_ics(url: str) -> list[dict]:
     return events
 
 
+async def fetch_and_parse_ktu_timetable(student_code: str) -> list[dict]:
+    """Atsisiunčia asmeninį KTU AIS tvarkaraštį užslaptinant studento kodą žurnaluose."""
+    url = KTU_TIMETABLE_URL_TEMPLATE.format(code=student_code)
+    masked = mask_url(url)
+    logger.debug("Atsisiunčiamas asmeninis KTU tvarkaraštis: %s", masked)
+
+    timeout = aiohttp.ClientTimeout(total=20)
+    try:
+        async with aiohttp.ClientSession(timeout=timeout) as session:
+            async with session.get(url) as resp:
+                logger.debug("KTU AIS HTTP atsakas (%s): status=%s", masked, resp.status)
+                resp.raise_for_status()
+                raw_bytes = await resp.read()
+    except Exception as exc:
+        raise RuntimeError(redact_secret(str(exc), student_code)) from None
+
+    try:
+        cal = Calendar.from_ical(raw_bytes)
+    except Exception as exc:
+        raise RuntimeError(f"Neteisingas kalendoriaus formatas: {redact_secret(str(exc), student_code)}") from None
+
+    events: list[dict] = []
+    for component in cal.walk():
+        if component.name != "VEVENT":
+            continue
+
+        uid = str(component.get("uid", "")).strip()
+        summary = str(component.get("summary", "Be pavadinimo")).strip()
+        raw_description = str(component.get("description", "")).strip()
+        raw_location = str(component.get("location", "")).strip()
+
+        start_dt = parse_ics_datetime(component.get("dtstart"))
+        end_dt = parse_ics_datetime(component.get("dtend")) or start_dt
+        if not uid or not start_dt:
+            continue
+
+        activity_type, teacher = parse_ktu_description(raw_description)
+        location_fmt = format_ktu_location(raw_location)
+        is_final_exam = "pagrindinis galutinis atsiskaitymas" in activity_type.lower()
+
+        events.append(
+            {
+                "uid": uid,
+                "summary": summary,
+                "activity_type": activity_type,
+                "teacher": teacher,
+                "location": location_fmt,
+                "start": start_dt,
+                "end": end_dt,
+                "is_final_exam": is_final_exam,
+            }
+        )
+
+    events.sort(key=lambda e: e["start"])
+    logger.debug("Išanalizuota %d KTU tvarkaraščio įrašų (%s)", len(events), masked)
+    return events
+
+
 async def save_known_courses(guild_id: int, events: list[dict]):
     """Išsaugo unikalius modulių pavadinimus iš .ics įvykių autocomplete pasiūlymams."""
     courses = {ev["course"].strip() for ev in events if ev.get("course", "").strip()}
@@ -619,6 +905,534 @@ async def save_known_courses(guild_id: int, events: list[dict]):
                 (guild_id, course[:100]),
             )
         await db.commit()
+
+
+class LinkTimetableModal(discord.ui.Modal, title="Link Personal KTU Timetable"):
+    student_input = discord.ui.TextInput(
+        label="KTU Student Code or Full .ics URL",
+        style=discord.TextStyle.short,
+        placeholder="e.g., F9691 or https://uais.cr.ktu.lt/ktuis/tv_rprt2.ical1?p=...",
+        required=True,
+        max_length=300,
+    )
+
+    async def on_submit(self, interaction: discord.Interaction):
+        extracted_code = extract_ktu_student_code(self.student_input.value)
+        if not extracted_code:
+            await interaction.response.send_message(
+                "Invalid student code or KTU timetable URL. Enter your student code (e.g. `F9691`) "
+                "or paste the full `tv_rprt2.ical1?p=...` URL.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            events = await fetch_and_parse_ktu_timetable(extracted_code)
+        except Exception as exc:
+            logger.warning(
+                "Naudotojui %s (%s) nepavyko nuskaityti KTU tvarkaraščio: %s",
+                interaction.user,
+                interaction.user.id,
+                redact_secret(str(exc), extracted_code),
+            )
+            await interaction.followup.send(
+                f"Failed to fetch your KTU timetable: `{redact_secret(str(exc), extracted_code)}`",
+                ephemeral=True,
+            )
+            return
+
+        encrypted_code = encrypt_student_code(extracted_code)
+        now = datetime.now(LOCAL_TZ)
+        upcoming_exams = [
+            ev for ev in events if ev["is_final_exam"] and ev["start"] > now
+        ]
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            await db.execute(
+                """
+                INSERT INTO user_schedules (user_id, encrypted_code, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET
+                    encrypted_code = excluded.encrypted_code,
+                    updated_at = excluded.updated_at
+                """,
+                (interaction.user.id, encrypted_code, int(now.timestamp())),
+            )
+            # Išsaugome pradinius egzaminų duomenis, kad pokyčių sekimas nesiųstų senų pranešimų
+            for ex in upcoming_exams:
+                await db.execute(
+                    """
+                    INSERT OR REPLACE INTO user_exam_snapshots
+                    (user_id, event_uid, summary, start_ts, location_fmt)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        interaction.user.id,
+                        ex["uid"],
+                        ex["summary"],
+                        int(ex["start"].timestamp()),
+                        ex["location"],
+                    ),
+                )
+            await db.commit()
+
+        logger.info(
+            "Naudotojas %s (%s) susiejo asmeninį KTU tvarkaraštį (įvykių: %d, egzaminų: %d, kodas užšifruotas)",
+            interaction.user,
+            interaction.user.id,
+            len(events),
+            len(upcoming_exams),
+        )
+
+        await interaction.followup.send(
+            "Your KTU timetable has been encrypted and linked.\n"
+            f"• **Total events found:** {len(events)}\n"
+            f"• **Upcoming final exams (`Pagrindinis galutinis atsiskaitymas`):** {len(upcoming_exams)}\n"
+            "• Use `/schedule daily` to configure daily DM lecture summaries.\n"
+            "• Use `/schedule exams` to configure final exam reminders.",
+            ephemeral=True,
+        )
+
+
+def build_daily_schedule_embed(
+    target_date,
+    day_events: list[dict],
+    is_tomorrow: bool,
+    now: datetime,
+) -> discord.Embed:
+    """Sukuria dienos paskaitų santraukos Embed kortelę."""
+    weekdays_lt = [
+        "Pirmadienis",
+        "Antradienis",
+        "Trečiadienis",
+        "Ketvirtadienis",
+        "Penktadienis",
+        "Šeštadienis",
+        "Sekmadienis",
+    ]
+    day_name = weekdays_lt[target_date.weekday()]
+    label = "Rytojaus tvarkaraštis" if is_tomorrow else "Šiandienos tvarkaraštis"
+    date_str = f"{target_date.strftime('%Y-%m-%d')} ({day_name})"
+
+    if not day_events:
+        embed = discord.Embed(
+            title=f"{label} • {date_str}",
+            description="Šią dieną suplanuotų paskaitų ar atsiskaitymų nėra.",
+            color=discord.Color.green(),
+            timestamp=now,
+        )
+        embed.set_footer(text="KTU AIS asmeninis tvarkaraštis")
+        return embed
+
+    has_exam = any(ev["is_final_exam"] for ev in day_events)
+    embed = discord.Embed(
+        title=f"{label} • {date_str}",
+        color=discord.Color.gold() if has_exam else discord.Color.blurple(),
+        timestamp=now,
+    )
+
+    lines: list[str] = []
+    prev_end: datetime | None = None
+
+    for ev in day_events:
+        if prev_end is not None:
+            gap_min = int((ev["start"] - prev_end).total_seconds() // 60)
+            if gap_min > 30:
+                lines.append(f"⏳ *Laisvas tarpas: {format_duration_lt(gap_min)}*\n")
+
+        start_str = ev["start"].strftime("%H:%M")
+        end_str = ev["end"].strftime("%H:%M")
+        badge = get_activity_badge(ev["activity_type"])
+
+        block = [
+            f"{badge} **{start_str}–{end_str}** | **{ev['summary']}**",
+            f"↳ *{ev['activity_type']}* • **{ev['location']}**",
+        ]
+        if ev["teacher"]:
+            block.append(f"↳ Dėst. {ev['teacher']}")
+
+        lines.append("\n".join(block) + "\n")
+        prev_end = ev["end"]
+
+    embed.description = "\n".join(lines)[:4000]
+    embed.set_footer(text=f"Iš viso užsiėmimų: {len(day_events)} • KTU AIS")
+    return embed
+
+
+def build_final_exams_embed(exams: list[dict], now: datetime) -> discord.Embed:
+    """Sukuria pagrindinių galutinių atsiskaitymų sąrašo kortelę."""
+    if not exams:
+        embed = discord.Embed(
+            title="Pagrindiniai galutiniai atsiskaitymai",
+            description="Artėjančių pagrindinių galutinių atsiskaitymų tvarkaraštyje nerasta.",
+            color=discord.Color.green(),
+            timestamp=now,
+        )
+        return embed
+
+    embed = discord.Embed(
+        title="Pagrindiniai galutiniai atsiskaitymai",
+        color=discord.Color.gold(),
+        timestamp=now,
+    )
+
+    prev_exam_date = None
+    for idx, ex in enumerate(exams[:10], start=1):
+        start_ts = int(ex["start"].timestamp())
+        end_str = ex["end"].strftime("%H:%M")
+        gap_note = ""
+        if prev_exam_date is not None:
+            diff_days = (ex["start"].date() - prev_exam_date).days
+            gap_note = f"\n*(Tarpas po ankstesnio egzamino: {diff_days} d.)*"
+
+        val_lines = [
+            f"Data: <t:{start_ts}:F> – **{end_str}** (<t:{start_ts}:R>)",
+            f"Vieta: **{ex['location']}**",
+        ]
+        if ex["teacher"]:
+            val_lines.append(f"Dėst.: {ex['teacher']}")
+        if gap_note:
+            val_lines.append(gap_note.strip())
+
+        embed.add_field(
+            name=f"{idx}. {ex['summary']}"[:256],
+            value="\n".join(val_lines)[:1024],
+            inline=False,
+        )
+        prev_exam_date = ex["start"].date()
+
+    embed.set_footer(text=f"Iš viso artėjančių egzaminų: {len(exams)} • KTU AIS")
+    return embed
+
+
+class ScheduleGroup(app_commands.Group):
+    def __init__(self, bot: "MoodleBot"):
+        super().__init__(
+            name="schedule",
+            description="Personal KTU timetable & DM exam reminders",
+        )
+        self.bot = bot
+
+    @app_commands.command(
+        name="link",
+        description="Link or update your personal KTU AIS timetable (student code is encrypted)",
+    )
+    async def link_schedule(self, interaction: discord.Interaction):
+        await interaction.response.send_modal(LinkTimetableModal())
+
+    @app_commands.command(
+        name="daily",
+        description="Configure daily DM lecture summary",
+    )
+    @app_commands.describe(
+        enabled="Enable or disable daily DM lecture summary",
+        time="Delivery time in HH:MM 24h format (e.g., 07:30 or 20:30)",
+        day="Send summary for today's or tomorrow's classes",
+        skip_empty="Do not send a DM on days with no classes",
+    )
+    @app_commands.choices(
+        day=[
+            app_commands.Choice(name="Today's classes (today)", value="today"),
+            app_commands.Choice(name="Tomorrow's classes (tomorrow)", value="tomorrow"),
+        ]
+    )
+    async def configure_daily(
+        self,
+        interaction: discord.Interaction,
+        enabled: bool,
+        time: str = "07:30",
+        day: str = "today",
+        skip_empty: bool = True,
+    ):
+        normalized_time = parse_hhmm(time)
+        if not normalized_time:
+            await interaction.response.send_message(
+                "Invalid time format. Use 24-hour `HH:MM`, e.g., `07:30` or `20:30`.",
+                ephemeral=True,
+            )
+            return
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT user_id FROM user_schedules WHERE user_id = ?",
+                (interaction.user.id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+            if not row:
+                await interaction.response.send_message(
+                    "Link your KTU timetable first using `/schedule link`.",
+                    ephemeral=True,
+                )
+                return
+
+            await db.execute(
+                """
+                UPDATE user_schedules
+                SET daily_enabled = ?, daily_time = ?, daily_target = ?, skip_empty_days = ?, last_daily_sent_date = NULL
+                WHERE user_id = ?
+                """,
+                (
+                    1 if enabled else 0,
+                    normalized_time,
+                    day,
+                    1 if skip_empty else 0,
+                    interaction.user.id,
+                ),
+            )
+            await db.commit()
+
+        logger.info(
+            "Naudotojas %s (%s) atnaujino /schedule daily (enabled=%s, time=%s, day=%s, skip_empty=%s)",
+            interaction.user,
+            interaction.user.id,
+            enabled,
+            normalized_time,
+            day,
+            skip_empty,
+        )
+
+        status_text = "Enabled" if enabled else "Disabled"
+        target_label = "Today's classes" if day == "today" else "Tomorrow's classes"
+        await interaction.response.send_message(
+            f"Daily DM summary updated:\n"
+            f"• **Status:** {status_text}\n"
+            f"• **Time:** `{normalized_time}` ({LOCAL_TZ.key})\n"
+            f"• **Schedule:** {target_label}\n"
+            f"• **Skip free days:** {'Yes' if skip_empty else 'No'}",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="exams",
+        description="Configure DM alerts for 'Pagrindinis galutinis atsiskaitymas'",
+    )
+    @app_commands.describe(
+        enabled="Enable or disable final exam DM reminders",
+        days_before="Days before exam to notify (comma-separated, e.g., 14, 7, 3, 1)",
+        hours_before="Extra reminder N hours before exam starts (0 to disable, e.g., 2)",
+        track_changes="Notify immediately if exam room or date/time changes",
+    )
+    async def configure_exams(
+        self,
+        interaction: discord.Interaction,
+        enabled: bool = True,
+        days_before: str = "14, 7, 3, 1",
+        hours_before: app_commands.Range[int, 0, 48] = 2,
+        track_changes: bool = True,
+    ):
+        parsed_days = parse_days_list(days_before)
+        if not parsed_days:
+            await interaction.response.send_message(
+                "Invalid `days_before` format. Use positive numbers, e.g., `14, 7, 3, 1`.",
+                ephemeral=True,
+            )
+            return
+
+        days_str = ",".join(str(d) for d in parsed_days)
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT user_id FROM user_schedules WHERE user_id = ?",
+                (interaction.user.id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+            if not row:
+                await interaction.response.send_message(
+                    "Link your KTU timetable first using `/schedule link`.",
+                    ephemeral=True,
+                )
+                return
+
+            await db.execute(
+                """
+                UPDATE user_schedules
+                SET exam_enabled = ?, exam_alert_days = ?, exam_hours_before = ?, track_exam_changes = ?
+                WHERE user_id = ?
+                """,
+                (
+                    1 if enabled else 0,
+                    days_str,
+                    hours_before,
+                    1 if track_changes else 0,
+                    interaction.user.id,
+                ),
+            )
+            await db.commit()
+
+        logger.info(
+            "Naudotojas %s (%s) atnaujino /schedule exams (enabled=%s, days=%s, hours=%d, track_changes=%s)",
+            interaction.user,
+            interaction.user.id,
+            enabled,
+            days_str,
+            hours_before,
+            track_changes,
+        )
+
+        days_label = ", ".join(f"{d} d." for d in parsed_days)
+        hours_label = f"{hours_before} h before start" if hours_before > 0 else "Disabled"
+        await interaction.response.send_message(
+            f"Final exam (`Pagrindinis galutinis atsiskaitymas`) alerts updated:\n"
+            f"• **Status:** {'Enabled' if enabled else 'Disabled'}\n"
+            f"• **Days before:** `{days_label}`\n"
+            f"• **Exam-day alert:** {hours_label}\n"
+            f"• **Room/time change alerts:** {'Enabled' if track_changes else 'Disabled'}",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
+        name="view",
+        description="View your classes or final exams right now",
+    )
+    @app_commands.describe(day="Select which schedule view to display")
+    @app_commands.choices(
+        day=[
+            app_commands.Choice(name="Today", value="today"),
+            app_commands.Choice(name="Tomorrow", value="tomorrow"),
+            app_commands.Choice(name="Final exams (session)", value="exams"),
+        ]
+    )
+    async def view_schedule(self, interaction: discord.Interaction, day: str = "today"):
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT encrypted_code FROM user_schedules WHERE user_id = ?",
+                (interaction.user.id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+        if not row:
+            await interaction.response.send_message(
+                "Link your KTU timetable first using `/schedule link`.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        try:
+            student_code = decrypt_student_code(row["encrypted_code"])
+            events = await fetch_and_parse_ktu_timetable(student_code)
+        except Exception as exc:
+            await interaction.followup.send(
+                f"Failed to fetch your timetable: `{exc}`",
+                ephemeral=True,
+            )
+            return
+
+        now = datetime.now(LOCAL_TZ)
+        if day == "exams":
+            upcoming_exams = [
+                ev for ev in events if ev["is_final_exam"] and ev["end"] > now
+            ]
+            embed = build_final_exams_embed(upcoming_exams, now)
+            await interaction.followup.send(embed=embed, ephemeral=True)
+            return
+
+        is_tomorrow = day == "tomorrow"
+        target_date = (now + timedelta(days=1)).date() if is_tomorrow else now.date()
+        day_events = [ev for ev in events if ev["start"].date() == target_date]
+        embed = build_daily_schedule_embed(target_date, day_events, is_tomorrow, now)
+        await interaction.followup.send(embed=embed, ephemeral=True)
+
+    @app_commands.command(
+        name="status",
+        description="Show your current personal timetable & DM reminder settings",
+    )
+    async def schedule_status(self, interaction: discord.Interaction):
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT * FROM user_schedules WHERE user_id = ?",
+                (interaction.user.id,),
+            ) as cursor:
+                row = await cursor.fetchone()
+
+        if not row:
+            await interaction.response.send_message(
+                "You have not linked a KTU timetable yet. Use `/schedule link`.",
+                ephemeral=True,
+            )
+            return
+
+        daily_status = (
+            f"Enabled at **{row['daily_time']}** ({'Today' if row['daily_target'] == 'today' else 'Tomorrow'})"
+            if row["daily_enabled"]
+            else "Disabled"
+        )
+        exam_days = ", ".join(f"{d} d." for d in row["exam_alert_days"].split(",") if d)
+        exam_hours = (
+            f"{row['exam_hours_before']} h before start"
+            if row["exam_hours_before"] > 0
+            else "Off"
+        )
+        exam_status = (
+            f"Enabled (`{exam_days}`; extra: {exam_hours}; changes: {'On' if row['track_exam_changes'] else 'Off'})"
+            if row["exam_enabled"]
+            else "Disabled"
+        )
+
+        embed = discord.Embed(
+            title="Personal KTU Schedule Settings",
+            color=discord.Color.teal(),
+        )
+        embed.add_field(name="Student Code", value="🔒 Encrypted & Hidden", inline=True)
+        embed.add_field(
+            name="Skip Free Days",
+            value="Yes" if row["skip_empty_days"] else "No",
+            inline=True,
+        )
+        embed.add_field(name="Daily DM Summary", value=daily_status, inline=False)
+        embed.add_field(
+            name="Final Exams (`Pagrindinis galutinis atsiskaitymas`)",
+            value=exam_status,
+            inline=False,
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
+    @app_commands.command(
+        name="unlink",
+        description="Delete your encrypted KTU student code and all personal settings",
+    )
+    async def unlink_schedule(self, interaction: discord.Interaction):
+        async with aiosqlite.connect(DB_PATH) as db:
+            cursor = await db.execute(
+                "DELETE FROM user_schedules WHERE user_id = ?",
+                (interaction.user.id,),
+            )
+            deleted = cursor.rowcount
+            await db.execute(
+                "DELETE FROM user_exam_snapshots WHERE user_id = ?",
+                (interaction.user.id,),
+            )
+            await db.execute(
+                "DELETE FROM user_exam_notifications WHERE user_id = ?",
+                (interaction.user.id,),
+            )
+            await db.commit()
+
+        if deleted == 0:
+            await interaction.response.send_message(
+                "No linked KTU timetable found for your account.",
+                ephemeral=True,
+            )
+            return
+
+        logger.info(
+            "Naudotojas %s (%s) ištrynė savo asmeninio tvarkaraščio duomenis (/schedule unlink)",
+            interaction.user,
+            interaction.user.id,
+        )
+        await interaction.response.send_message(
+            "Your encrypted student code and personal schedule settings have been permanently deleted.",
+            ephemeral=True,
+        )
 
 
 class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
@@ -726,7 +1540,11 @@ class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
 
 class MoodleGroup(app_commands.Group):
     def __init__(self, bot: "MoodleBot"):
-        super().__init__(name="moodle", description="Moodle atsiskaitymų pranešimų valdymas")
+        super().__init__(
+            name="moodle",
+            description="Moodle atsiskaitymų pranešimų valdymas",
+            guild_only=True,
+        )
         self.bot = bot
 
     @app_commands.command(
@@ -1973,11 +2791,13 @@ class MoodleBot(commands.Bot):
         intents = discord.Intents.default()
         super().__init__(command_prefix="!", intents=intents)
         self.tree.add_command(MoodleGroup(self))
+        self.tree.add_command(ScheduleGroup(self))
         self.tree.add_command(create_temp_channels)
         self.tree.add_command(add_temp_members_command)
         self.tree.add_command(extend_temp_channel)
         self.tree.add_command(ConfigGroup(self))
         self._check_lock = asyncio.Lock()
+        self._personal_lock = asyncio.Lock()
 
     async def setup_hook(self):
         os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
@@ -2092,12 +2912,56 @@ class MoodleBot(commands.Bot):
                 except aiosqlite.OperationalError:
                     pass
 
+            # Asmeninių tvarkaraščių ir egzaminų pranešimų lentelės
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_schedules (
+                    user_id INTEGER PRIMARY KEY,
+                    encrypted_code TEXT NOT NULL,
+                    daily_enabled INTEGER NOT NULL DEFAULT 0,
+                    daily_time TEXT NOT NULL DEFAULT '07:30',
+                    daily_target TEXT NOT NULL DEFAULT 'today',
+                    skip_empty_days INTEGER NOT NULL DEFAULT 1,
+                    last_daily_sent_date TEXT,
+                    exam_enabled INTEGER NOT NULL DEFAULT 1,
+                    exam_alert_days TEXT NOT NULL DEFAULT '14,7,3,1',
+                    exam_hours_before INTEGER NOT NULL DEFAULT 2,
+                    track_exam_changes INTEGER NOT NULL DEFAULT 1,
+                    updated_at INTEGER NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_exam_snapshots (
+                    user_id INTEGER NOT NULL,
+                    event_uid TEXT NOT NULL,
+                    summary TEXT NOT NULL,
+                    start_ts INTEGER NOT NULL,
+                    location_fmt TEXT NOT NULL,
+                    PRIMARY KEY (user_id, event_uid)
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS user_exam_notifications (
+                    user_id INTEGER NOT NULL,
+                    event_uid TEXT NOT NULL,
+                    alert_type TEXT NOT NULL,
+                    start_ts INTEGER NOT NULL,
+                    PRIMARY KEY (user_id, event_uid, alert_type, start_ts)
+                )
+                """
+            )
+
             await db.commit()
 
         synced = await self.tree.sync()
         logger.info("Sinchronizuota %d Discord slash komandų", len(synced))
         self.periodic_check.start()
         self.cleanup_temp_channels.start()
+        self.process_personal_schedules.start()
 
     async def on_ready(self):
         logger.info(
@@ -2739,6 +3603,295 @@ class MoodleBot(commands.Bot):
     async def before_cleanup_temp_channels(self):
         await self.wait_until_ready()
 
+    @tasks.loop(minutes=1)
+    async def process_personal_schedules(self):
+        """Kas minutę tikrina asmenines dienos santraukas bei egzaminų priminimus (DM)."""
+        if self._personal_lock.locked():
+            return
+
+        async with self._personal_lock:
+            now = datetime.now(LOCAL_TZ)
+            current_hhmm = now.strftime("%H:%M")
+            today_str = now.strftime("%Y-%m-%d")
+
+            async with aiosqlite.connect(DB_PATH) as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute("SELECT * FROM user_schedules") as cursor:
+                    users = await cursor.fetchall()
+
+                for row in users:
+                    user_id = row["user_id"]
+                    need_daily = (
+                        row["daily_enabled"] == 1
+                        and row["daily_time"] == current_hhmm
+                        and row["last_daily_sent_date"] != today_str
+                    )
+                    # Egzaminus tikriname kas 15 min., kad nepražiopsotume valandinių priminimų ir auditorijų pokyčių
+                    need_exams = row["exam_enabled"] == 1 and (now.minute % 15 == 0)
+
+                    if not need_daily and not need_exams:
+                        continue
+
+                    try:
+                        student_code = decrypt_student_code(row["encrypted_code"])
+                        events = await fetch_and_parse_ktu_timetable(student_code)
+                    except Exception as exc:
+                        logger.warning(
+                            "Nepavyko nuskaityti KTU tvarkaraščio naudotojui %s: %s",
+                            user_id,
+                            exc,
+                        )
+                        continue
+
+                    discord_user = self.get_user(user_id)
+                    if discord_user is None:
+                        try:
+                            discord_user = await self.fetch_user(user_id)
+                        except Exception as exc:
+                            logger.warning("Nepavyko rasti Discord naudotojo %s: %s", user_id, exc)
+                            continue
+
+                    # 1. Dienos paskaitų santrauka
+                    if need_daily:
+                        is_tomorrow = row["daily_target"] == "tomorrow"
+                        target_date = (now + timedelta(days=1)).date() if is_tomorrow else now.date()
+                        day_events = [ev for ev in events if ev["start"].date() == target_date]
+
+                        if not day_events and row["skip_empty_days"] == 1:
+                            logger.debug(
+                                "Praleidžiama dienos santrauka naudotojui %s (%s) — paskaitų nėra",
+                                discord_user,
+                                user_id,
+                            )
+                        else:
+                            embed = build_daily_schedule_embed(
+                                target_date, day_events, is_tomorrow, now
+                            )
+                            try:
+                                await discord_user.send(embed=embed)
+                                logger.info(
+                                    "Išsiųsta dienos tvarkaraščio santrauka į DM naudotojui %s (%s)",
+                                    discord_user,
+                                    user_id,
+                                )
+                            except discord.Forbidden:
+                                logger.warning(
+                                    "Negalima išsiųsti DM naudotojui %s (%s) — išjungtos asmeninės žinutės",
+                                    discord_user,
+                                    user_id,
+                                )
+                            except Exception as exc:
+                                logger.error(
+                                    "Klaida siunčiant dienos santrauką naudotojui %s (%s): %s",
+                                    discord_user,
+                                    user_id,
+                                    exc,
+                                )
+
+                        await db.execute(
+                            "UPDATE user_schedules SET last_daily_sent_date = ? WHERE user_id = ?",
+                            (today_str, user_id),
+                        )
+                        await db.commit()
+
+                    # 2. Pagrindiniai galutiniai atsiskaitymai
+                    if need_exams:
+                        upcoming_exams = [
+                            ev for ev in events if ev["is_final_exam"] and ev["start"] > now
+                        ]
+                        alert_days_list = parse_days_list(row["exam_alert_days"])
+                        hours_before = row["exam_hours_before"]
+
+                        for ex in upcoming_exams:
+                            start_ts = int(ex["start"].timestamp())
+                            end_str = ex["end"].strftime("%H:%M")
+
+                            # 2a. Auditorijos arba laiko pokyčių sekimas
+                            if row["track_exam_changes"] == 1:
+                                async with db.execute(
+                                    """
+                                    SELECT start_ts, location_fmt FROM user_exam_snapshots
+                                    WHERE user_id = ? AND event_uid = ?
+                                    """,
+                                    (user_id, ex["uid"]),
+                                ) as cursor:
+                                    snap = await cursor.fetchone()
+
+                                if snap is None:
+                                    await db.execute(
+                                        """
+                                        INSERT INTO user_exam_snapshots
+                                        (user_id, event_uid, summary, start_ts, location_fmt)
+                                        VALUES (?, ?, ?, ?, ?)
+                                        """,
+                                        (user_id, ex["uid"], ex["summary"], start_ts, ex["location"]),
+                                    )
+                                    await db.commit()
+                                elif snap["start_ts"] != start_ts or snap["location_fmt"] != ex["location"]:
+                                    changes = []
+                                    if snap["start_ts"] != start_ts:
+                                        changes.append(
+                                            f"• **Laikas:** <t:{snap['start_ts']}:F> → <t:{start_ts}:F>"
+                                        )
+                                    if snap["location_fmt"] != ex["location"]:
+                                        changes.append(
+                                            f"• **Vieta:** `{snap['location_fmt']}` → **{ex['location']}**"
+                                        )
+
+                                    change_embed = discord.Embed(
+                                        title=f"Atnaujinta egzamino informacija: {ex['summary']}",
+                                        description="\n".join(changes),
+                                        color=discord.Color.orange(),
+                                        timestamp=now,
+                                    )
+                                    change_embed.set_footer(text="Pagrindinis galutinis atsiskaitymas • KTU AIS")
+                                    try:
+                                        await discord_user.send(embed=change_embed)
+                                        logger.info(
+                                            "Išsiųstas egzamino pokyčio pranešimas į DM naudotojui %s (%s): %s",
+                                            discord_user,
+                                            user_id,
+                                            ex["summary"],
+                                        )
+                                    except Exception as exc:
+                                        logger.warning(
+                                            "Nepavyko išsiųsti egzamino pokyčio DM naudotojui %s: %s",
+                                            user_id,
+                                            exc,
+                                        )
+
+                                    await db.execute(
+                                        """
+                                        UPDATE user_exam_snapshots
+                                        SET summary = ?, start_ts = ?, location_fmt = ?
+                                        WHERE user_id = ? AND event_uid = ?
+                                        """,
+                                        (ex["summary"], start_ts, ex["location"], user_id, ex["uid"]),
+                                    )
+                                    await db.commit()
+
+                            # 2b. Dienų priminimai (siunčiami nuo 08:00 ryto)
+                            days_left = (ex["start"].date() - now.date()).days
+                            if days_left in alert_days_list and now.hour >= 8:
+                                alert_key = f"day_{days_left}"
+                                async with db.execute(
+                                    """
+                                    SELECT 1 FROM user_exam_notifications
+                                    WHERE user_id = ? AND event_uid = ? AND alert_type = ? AND start_ts = ?
+                                    """,
+                                    (user_id, ex["uid"], alert_key, start_ts),
+                                ) as cursor:
+                                    already_sent = await cursor.fetchone() is not None
+
+                                if not already_sent:
+                                    day_word = "šiandien" if days_left == 0 else f"po {days_left} d."
+                                    ex_embed = discord.Embed(
+                                        title=f"🟡 Egzaminas {day_word}: {ex['summary']}",
+                                        color=discord.Color.red() if days_left <= 1 else discord.Color.gold(),
+                                        timestamp=now,
+                                    )
+                                    ex_embed.add_field(
+                                        name="Laikas",
+                                        value=f"<t:{start_ts}:F> – **{end_str}** (<t:{start_ts}:R>)",
+                                        inline=False,
+                                    )
+                                    ex_embed.add_field(
+                                        name="Vieta",
+                                        value=f"**{ex['location']}**",
+                                        inline=True,
+                                    )
+                                    if ex["teacher"]:
+                                        ex_embed.add_field(
+                                            name="Dėstytojas",
+                                            value=ex["teacher"],
+                                            inline=True,
+                                        )
+                                    ex_embed.set_footer(text="Pagrindinis galutinis atsiskaitymas • KTU AIS")
+
+                                    try:
+                                        await discord_user.send(embed=ex_embed)
+                                        await db.execute(
+                                            """
+                                            INSERT INTO user_exam_notifications
+                                            (user_id, event_uid, alert_type, start_ts)
+                                            VALUES (?, ?, ?, ?)
+                                            """,
+                                            (user_id, ex["uid"], alert_key, start_ts),
+                                        )
+                                        await db.commit()
+                                        logger.info(
+                                            "Išsiųstas egzamino priminimas (%s) į DM naudotojui %s (%s): %s",
+                                            alert_key,
+                                            discord_user,
+                                            user_id,
+                                            ex["summary"],
+                                        )
+                                    except Exception as exc:
+                                        logger.warning(
+                                            "Nepavyko išsiųsti egzamino priminimo DM naudotojui %s: %s",
+                                            user_id,
+                                            exc,
+                                        )
+
+                            # 2c. Papildomas priminimas likus N valandų iki egzamino
+                            seconds_left = (ex["start"] - now).total_seconds()
+                            if hours_before > 0 and 0 < seconds_left <= hours_before * 3600:
+                                alert_key = f"hours_{hours_before}"
+                                async with db.execute(
+                                    """
+                                    SELECT 1 FROM user_exam_notifications
+                                    WHERE user_id = ? AND event_uid = ? AND alert_type = ? AND start_ts = ?
+                                    """,
+                                    (user_id, ex["uid"], alert_key, start_ts),
+                                ) as cursor:
+                                    already_sent = await cursor.fetchone() is not None
+
+                                if not already_sent:
+                                    soon_embed = discord.Embed(
+                                        title=f"⏰ Netrukus egzaminas: {ex['summary']}",
+                                        color=discord.Color.red(),
+                                        timestamp=now,
+                                    )
+                                    soon_embed.add_field(
+                                        name="Pradžia",
+                                        value=f"<t:{start_ts}:t> – **{end_str}** (<t:{start_ts}:R>)",
+                                        inline=True,
+                                    )
+                                    soon_embed.add_field(
+                                        name="Vieta",
+                                        value=f"**{ex['location']}**",
+                                        inline=True,
+                                    )
+                                    soon_embed.set_footer(text="Pagrindinis galutinis atsiskaitymas • KTU AIS")
+
+                                    try:
+                                        await discord_user.send(embed=soon_embed)
+                                        await db.execute(
+                                            """
+                                            INSERT INTO user_exam_notifications
+                                            (user_id, event_uid, alert_type, start_ts)
+                                            VALUES (?, ?, ?, ?)
+                                            """,
+                                            (user_id, ex["uid"], alert_key, start_ts),
+                                        )
+                                        await db.commit()
+                                        logger.info(
+                                            "Išsiųstas valandinis egzamino priminimas (%s) naudotojui %s (%s)",
+                                            alert_key,
+                                            discord_user,
+                                            user_id,
+                                        )
+                                    except Exception as exc:
+                                        logger.warning(
+                                            "Nepavyko išsiųsti valandinio egzamino priminimo naudotojui %s: %s",
+                                            user_id,
+                                            exc,
+                                        )
+
+    @process_personal_schedules.before_loop
+    async def before_process_personal_schedules(self):
+        await self.wait_until_ready()
+
     @tasks.loop(minutes=CHECK_INTERVAL)
     async def periodic_check(self):
         await self.check_feeds()
@@ -2925,7 +4078,6 @@ class MoodleBot(commands.Bot):
                 logger.info("Pradedamas Moodle šaltinių tikrinimas (iš viso šaltinių: %d)", len(feeds))
                 now = datetime.now(LOCAL_TZ)
 
-                # Grupuojame visus šaltinius pagal (guild_id, channel_id) -> 1 bendra žinutė kanalui
                 grouped_feeds: dict[tuple[int, int], list[aiosqlite.Row]] = {}
                 for feed in feeds:
                     key = (feed["guild_id"], feed["channel_id"])
@@ -3006,7 +4158,6 @@ class MoodleBot(commands.Bot):
                     )
                     view = self.build_moodle_board_view(top_events)
 
-                    # Renkame visus galimus esamus žinutės ID (iš pinned_board_state ir feeds)
                     candidate_msg_ids: list[int] = []
                     async with db.execute(
                         """
@@ -3045,7 +4196,6 @@ class MoodleBot(commands.Bot):
                                 exc,
                             )
 
-                    # Atpininame perteklines senas atskirų šaltinių žinutes, jei buvo likę iš senesnės versijos
                     for extra_id in extra_msg_ids:
                         try:
                             extra_msg = await channel.fetch_message(extra_id)
@@ -3079,14 +4229,6 @@ class MoodleBot(commands.Bot):
                             exc,
                         )
                         continue
-
-                    new_top_sig = "|".join(
-                        f"{ev['uid']}:{int(ev['deadline'].timestamp())}" for ev in top_events
-                    )
-                    old_top_sig = "|".join(
-                        f"{f_row['current_event_uid'] or ''}:{f_row['current_deadline_ts'] or ''}"
-                        for f_row in ch_feeds[:1]
-                    )
 
                     prev_events_json = ""
                     async with db.execute(
@@ -3149,16 +4291,6 @@ class MoodleBot(commands.Bot):
                             channel_id,
                             len(ch_feeds),
                             summaries,
-                        )
-                    else:
-                        logger.debug(
-                            "[%s] Patikrintas kanalas %s (msg=%s, šaltinių=%d): TOP 3 nepasikeitė (sig=%s/%s)",
-                            guild_str,
-                            channel_id,
-                            target_msg.id,
-                            len(ch_feeds),
-                            new_top_sig,
-                            old_top_sig,
                         )
 
                 logger.info("Moodle šaltinių tikrinimas baigtas")
