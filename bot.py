@@ -1,8 +1,12 @@
 import asyncio
+from collections import deque
+import io
 import logging
+from logging.handlers import RotatingFileHandler
 import math
 import os
 import re
+import sys
 from datetime import datetime
 from urllib.parse import parse_qs, urlparse
 from zoneinfo import ZoneInfo
@@ -19,20 +23,118 @@ load_dotenv()
 
 DISCORD_TOKEN = os.getenv("DISCORD_TOKEN", "")
 DB_PATH = os.getenv("DB_PATH", "/app/data/moodle_bot.db")
+LOG_FILE_PATH = os.getenv(
+    "LOG_FILE_PATH", os.path.join(os.path.dirname(DB_PATH) or ".", "bot.log")
+)
+LOG_LEVEL_NAME = os.getenv("LOG_LEVEL", "INFO").upper()
 CHECK_INTERVAL = int(os.getenv("CHECK_INTERVAL_MINUTES", "30"))
 DEFAULT_TEMP_TIMEOUT_MIN = 30
 MAX_TEMP_TIMEOUT_MIN = 14 * 24 * 60  # 14 dienų (20160 min.)
 LOCAL_TZ = ZoneInfo(os.getenv("TZ", "Europe/Vilnius"))
 
-logging.basicConfig(
-    level=logging.INFO,
-    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-)
+
+class TzFormatter(logging.Formatter):
+    """Žurnalo formatuotojas, naudojantis nurodytą lokalią laiko juostą."""
+
+    def formatTime(self, record, datefmt=None):
+        dt = datetime.fromtimestamp(record.created, tz=LOCAL_TZ)
+        if datefmt:
+            return dt.strftime(datefmt)
+        return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+class MemoryLogHandler(logging.Handler):
+    """Laiko paskutinius N žurnalo įrašų atmintyje komandai /config logs."""
+
+    def __init__(self, maxlen: int = 500):
+        super().__init__(level=logging.DEBUG)
+        self.records: deque[tuple[int, str]] = deque(maxlen=maxlen)
+
+    def emit(self, record: logging.LogRecord):
+        try:
+            msg = self.format(record)
+            self.records.append((record.levelno, msg))
+        except Exception:
+            self.handleError(record)
+
+    def get_logs(self, limit: int = 25, min_level: int = logging.DEBUG) -> list[str]:
+        filtered = [msg for lvl, msg in self.records if lvl >= min_level]
+        return filtered[-limit:]
+
+
+LOG_FORMAT = "%(asctime)s [%(levelname)-7s] [%(name)s] %(message)s"
+log_formatter = TzFormatter(LOG_FORMAT)
+
+console_level = getattr(logging, LOG_LEVEL_NAME, logging.INFO)
+console_handler = logging.StreamHandler(sys.stdout)
+console_handler.setLevel(console_level)
+console_handler.setFormatter(log_formatter)
+
+memory_log_handler = MemoryLogHandler(maxlen=500)
+memory_log_handler.setFormatter(log_formatter)
+
 logger = logging.getLogger("moodle-bot")
+logger.setLevel(logging.DEBUG)
+logger.propagate = False
+logger.addHandler(console_handler)
+logger.addHandler(memory_log_handler)
+
+# Prijungiame ir discord.py svarbius įspėjimus/klaidas į tą patį žurnalą
+discord_logger = logging.getLogger("discord")
+discord_logger.setLevel(logging.WARNING)
+discord_logger.addHandler(console_handler)
+discord_logger.addHandler(memory_log_handler)
+
+
+def setup_file_logging():
+    """Įjungia įrašymą į besisukantį žurnalo failą diske."""
+    try:
+        log_dir = os.path.dirname(LOG_FILE_PATH)
+        if log_dir:
+            os.makedirs(log_dir, exist_ok=True)
+
+        # Jei failas jau egzistuoja po perkrovimo, užpildome pradinius įrašus į atminties buferį
+        if os.path.exists(LOG_FILE_PATH) and not memory_log_handler.records:
+            with open(LOG_FILE_PATH, "r", encoding="utf-8", errors="replace") as f:
+                tail_lines = deque(f, maxlen=300)
+            for line in tail_lines:
+                clean_line = line.rstrip("\r\n")
+                if not clean_line:
+                    continue
+                lvl = logging.INFO
+                if "[ERROR" in clean_line or "[CRITICAL" in clean_line:
+                    lvl = logging.ERROR
+                elif "[WARNING" in clean_line:
+                    lvl = logging.WARNING
+                elif "[DEBUG" in clean_line:
+                    lvl = logging.DEBUG
+                memory_log_handler.records.append((lvl, clean_line))
+
+        file_handler = RotatingFileHandler(
+            LOG_FILE_PATH,
+            maxBytes=2 * 1024 * 1024,  # 2 MB
+            backupCount=3,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(logging.DEBUG)
+        file_handler.setFormatter(log_formatter)
+        logger.addHandler(file_handler)
+        discord_logger.addHandler(file_handler)
+    except Exception as exc:
+        logger.warning("Nepavyko sukonfigūruoti failinio žurnalo (%s): %s", LOG_FILE_PATH, exc)
+
+
+def fmt_guild(guild: discord.Guild | None, guild_id: int | None = None) -> str:
+    """Suformatuoja serverio identifikatorių žurnalo įrašams."""
+    if guild is not None:
+        return f"{guild.name} ({guild.id})"
+    if guild_id is not None:
+        return f"guild:{guild_id}"
+    return "DM"
 
 
 def mask_url(url: str) -> str:
-    """Paslepia authtoken parametrą rodant nuorodą sąraše."""
+    """Paslepia authtoken parametrą rodant nuorodą sąraše ar žurnaluose."""
     return re.sub(r"(authtoken=)[^&]+", r"\1***", url)
 
 
@@ -69,7 +171,6 @@ def parse_duration_minutes(raw: str) -> int | None:
     if not matches:
         return None
 
-    # Patikriname, ar neliko neatpažintų simbolių
     reconstructed = token_pattern.sub("", text).strip()
     if reconstructed:
         return None
@@ -186,7 +287,6 @@ async def parse_targets_from_text(
         else:
             unresolved.append(str(tid))
 
-    # Jei liko paprasto teksto be @ mention, bandome atpažinti pagal rolę arba nario vardą
     leftover_tokens = [
         tok.strip().lstrip("@")
         for tok in re.split(r"[,;\s]+", cleaned)
@@ -446,9 +546,12 @@ def extract_course_name(component) -> str:
 
 async def fetch_and_parse_ics(url: str) -> list[dict]:
     """Atsisiunčia .ics failą iš Moodle ir grąžina įvykių sąrašą."""
+    masked = mask_url(url)
+    logger.debug("Atsisiunčiamas Moodle .ics: %s", masked)
     timeout = aiohttp.ClientTimeout(total=20)
     async with aiohttp.ClientSession(timeout=timeout) as session:
         async with session.get(url) as resp:
+            logger.debug("Moodle HTTP atsakas (%s): status=%s", masked, resp.status)
             resp.raise_for_status()
             raw_bytes = await resp.read()
 
@@ -481,6 +584,7 @@ async def fetch_and_parse_ics(url: str) -> list[dict]:
         )
 
     events.sort(key=lambda e: e["deadline"])
+    logger.debug("Išanalizuota %d VEVENT įrašų iš %s", len(events), masked)
     return events
 
 
@@ -525,7 +629,13 @@ class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
 
     async def on_submit(self, interaction: discord.Interaction):
         url = self.feed_url.value.strip()
+        guild_str = fmt_guild(interaction.guild, interaction.guild_id)
         if not url.startswith(("http://", "https://")):
+            logger.warning(
+                "[%s] %s pateikė neteisingą Moodle URL protokolą",
+                guild_str,
+                interaction.user,
+            )
             await interaction.response.send_message(
                 "Klaida: nuoroda turi prasidėti `http://` arba `https://`.",
                 ephemeral=True,
@@ -537,6 +647,13 @@ class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
         try:
             events = await fetch_and_parse_ics(url)
         except Exception as exc:
+            logger.error(
+                "[%s] Nepavyko nuskaityti Moodle .ics (%s) naudotojui %s: %s",
+                guild_str,
+                mask_url(url),
+                interaction.user,
+                exc,
+            )
             await interaction.followup.send(
                 f"Nepavyko nuskaityti `.ics` failo iš nurodytos nuorodos:\n`{exc}`",
                 ephemeral=True,
@@ -568,6 +685,18 @@ class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
         now = datetime.now(LOCAL_TZ)
         upcoming_count = sum(1 for e in events if e["deadline"] > now)
 
+        logger.info(
+            "[%s] Pridėtas Moodle šaltinis ID=%s '%s' (kanalas=%s, dienos=%s, būsimų=%d, url=%s) — pridėjo %s",
+            guild_str,
+            feed_id,
+            name,
+            self.channel_id,
+            days_str,
+            upcoming_count,
+            mask_url(url),
+            interaction.user,
+        )
+
         await interaction.followup.send(
             f"Šaltinis **{name}** (ID: `{feed_id}`) sėkmingai pridėtas.\n"
             f"• **Kanalas:** <#{self.channel_id}>\n"
@@ -585,20 +714,20 @@ class MoodleGroup(app_commands.Group):
         self.bot = bot
 
     @app_commands.command(
-        name="prideti",
+        name="add",
         description="Atidaro formą naujai Moodle .ics nuorodai pridėti",
     )
     @app_commands.describe(
-        kanalas="Kanalas, į kurį bus siunčiami priminimai",
-        dienos="Dienų skaičius iki termino, atskirtas kableliais (pvz.: 7, 3, 1)",
+        channel="Kanalas, į kurį bus siunčiami priminimai",
+        days="Dienų skaičius iki termino, atskirtas kableliais (pvz.: 7, 3, 1)",
     )
     async def add_feed(
         self,
         interaction: discord.Interaction,
-        kanalas: discord.TextChannel,
-        dienos: str = "7, 3, 1",
+        channel: discord.TextChannel,
+        days: str = "7, 3, 1",
     ):
-        parsed_days = parse_days_list(dienos)
+        parsed_days = parse_days_list(days)
         if not parsed_days:
             await interaction.response.send_message(
                 "Neteisingas dienų formatas. Naudokite teigiamus skaičius, pvz.: `7, 3, 1`.",
@@ -606,14 +735,26 @@ class MoodleGroup(app_commands.Group):
             )
             return
 
-        modal = AddFeedModal(self.bot, kanalas.id, parsed_days)
+        logger.debug(
+            "[%s] %s atidarė /moodle add modalą (kanalas=%s, dienos=%s)",
+            fmt_guild(interaction.guild, interaction.guild_id),
+            interaction.user,
+            channel.id,
+            parsed_days,
+        )
+        modal = AddFeedModal(self.bot, channel.id, parsed_days)
         await interaction.response.send_modal(modal)
 
     @app_commands.command(
-        name="sarasas",
+        name="list",
         description="Rodo visus šiame serveryje sukonfigūruotus Moodle šaltinius",
     )
     async def list_feeds(self, interaction: discord.Interaction):
+        logger.debug(
+            "[%s] %s iškvietė /moodle list",
+            fmt_guild(interaction.guild, interaction.guild_id),
+            interaction.user,
+        )
         async with aiosqlite.connect(DB_PATH) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
@@ -624,7 +765,7 @@ class MoodleGroup(app_commands.Group):
 
         if not rows:
             await interaction.response.send_message(
-                "Šiame serveryje dar nėra pridėtų Moodle nuorodų. Naudokite `/moodle prideti`.",
+                "Šiame serveryje dar nėra pridėtų Moodle nuorodų. Naudokite `/moodle add`.",
                 ephemeral=True,
             )
             return
@@ -646,11 +787,12 @@ class MoodleGroup(app_commands.Group):
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(
-        name="istrinti",
+        name="remove",
         description="Pašalina Moodle kalendoriaus šaltinį pagal jo ID",
     )
-    @app_commands.describe(id="Šaltinio ID iš komandos /moodle sarasas")
+    @app_commands.describe(id="Šaltinio ID iš komandos /moodle list")
     async def remove_feed(self, interaction: discord.Interaction, id: int):
+        guild_str = fmt_guild(interaction.guild, interaction.guild_id)
         async with aiosqlite.connect(DB_PATH) as db:
             cursor = await db.execute(
                 "DELETE FROM feeds WHERE id = ? AND guild_id = ?",
@@ -660,20 +802,39 @@ class MoodleGroup(app_commands.Group):
             await db.commit()
 
         if cursor.rowcount == 0:
+            logger.warning(
+                "[%s] %s bandė pašalinti neegzistuojantį Moodle šaltinį ID=%s",
+                guild_str,
+                interaction.user,
+                id,
+            )
             await interaction.response.send_message(
                 f"Šaltinis su ID `{id}` nerastas.", ephemeral=True
             )
         else:
+            logger.info(
+                "[%s] %s pašalino Moodle šaltinį ID=%s",
+                guild_str,
+                interaction.user,
+                id,
+            )
             await interaction.response.send_message(
                 f"Šaltinis su ID `{id}` pašalintas.", ephemeral=True
             )
 
     @app_commands.command(
-        name="artimiausi",
+        name="upcoming",
         description="Parodo artimiausius atsiskaitymus iš visų pridėtų šaltinių",
     )
-    @app_commands.describe(dienos="Kiek dienų į priekį rodyti (numatyta: 14)")
-    async def upcoming(self, interaction: discord.Interaction, dienos: int = 14):
+    @app_commands.describe(days="Kiek dienų į priekį rodyti (numatyta: 14)")
+    async def upcoming(self, interaction: discord.Interaction, days: int = 14):
+        guild_str = fmt_guild(interaction.guild, interaction.guild_id)
+        logger.debug(
+            "[%s] %s iškvietė /moodle upcoming (days=%s)",
+            guild_str,
+            interaction.user,
+            days,
+        )
         await interaction.response.defer(ephemeral=True)
 
         async with aiosqlite.connect(DB_PATH) as db:
@@ -686,7 +847,7 @@ class MoodleGroup(app_commands.Group):
 
         if not feeds:
             await interaction.followup.send(
-                "Pirmiausia pridėkite nuorodą per `/moodle prideti`.", ephemeral=True
+                "Pirmiausia pridėkite nuorodą per `/moodle add`.", ephemeral=True
             )
             return
 
@@ -700,14 +861,20 @@ class MoodleGroup(app_commands.Group):
                     await save_known_courses(interaction.guild_id, events)
                 for ev in events:
                     delta = ev["deadline"] - now
-                    if 0 <= delta.total_seconds() <= dienos * 86400:
+                    if 0 <= delta.total_seconds() <= days * 86400:
                         collected.append((ev["deadline"], feed["name"], ev))
             except Exception as exc:
-                logger.warning("Klaida nuskaitant feed %s: %s", feed["id"], exc)
+                logger.warning(
+                    "[%s] Klaida nuskaitant feed ID=%s (%s): %s",
+                    guild_str,
+                    feed["id"],
+                    mask_url(feed["url"]),
+                    exc,
+                )
 
         if not collected:
             await interaction.followup.send(
-                f"Artimiausias **{dienos} d.** jokių atsiskaitymų nerasta.",
+                f"Artimiausias **{days} d.** jokių atsiskaitymų nerasta.",
                 ephemeral=True,
             )
             return
@@ -723,7 +890,7 @@ class MoodleGroup(app_commands.Group):
             )
 
         embed = discord.Embed(
-            title=f"Artimiausi atsiskaitymai ({dienos} d. laikotarpis)",
+            title=f"Artimiausi atsiskaitymai ({days} d. laikotarpis)",
             description="\n".join(lines),
             color=discord.Color.green(),
         )
@@ -787,24 +954,24 @@ async def duration_autocomplete(
 
 
 @app_commands.command(
-    name="prideti",
+    name="add",
     description="Sukuria laikinus teksto ir balso kanalus pasirinkta tema ar moduliu",
 )
 @app_commands.describe(
-    pavadinimas="Kanalų pavadinimas (automatiškai siūlomi ir Moodle moduliai)",
-    laikas="Neaktyvumo terminas iki ištrynimo (pvz.: 30m, 2h, 3d, 14d; maks. 14 d.)",
-    zmones="Žmonės ir (arba) rolės, kuriems suteikti prieigą (pvz.: @Jonas @Grupė; tuščia – matys visi)",
+    name="Kanalų pavadinimas (automatiškai siūlomi ir Moodle moduliai)",
+    duration="Neaktyvumo terminas iki ištrynimo (pvz.: 30m, 2h, 3d, 14d; maks. 14 d.)",
+    members="Žmonės ir (arba) rolės, kuriems suteikti prieigą (pvz.: @Jonas @Grupė; tuščia – matys visi)",
 )
 @app_commands.autocomplete(
-    pavadinimas=course_name_autocomplete,
-    laikas=duration_autocomplete,
+    name=course_name_autocomplete,
+    duration=duration_autocomplete,
 )
 @app_commands.guild_only()
 async def create_temp_channels(
     interaction: discord.Interaction,
-    pavadinimas: str,
-    laikas: str | None = None,
-    zmones: str | None = None,
+    name: str,
+    duration: str | None = None,
+    members: str | None = None,
 ):
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message(
@@ -812,7 +979,8 @@ async def create_temp_channels(
         )
         return
 
-    clean_title = pavadinimas.strip()
+    guild_str = fmt_guild(interaction.guild)
+    clean_title = name.strip()
     if not clean_title:
         await interaction.response.send_message(
             "Nurodykite netuščią kanalų pavadinimą.", ephemeral=True
@@ -820,11 +988,17 @@ async def create_temp_channels(
         return
 
     custom_timeout: int | None = None
-    if laikas is not None and laikas.strip():
-        parsed_min = parse_duration_minutes(laikas)
+    if duration is not None and duration.strip():
+        parsed_min = parse_duration_minutes(duration)
         if parsed_min is None or parsed_min < 1 or parsed_min > MAX_TEMP_TIMEOUT_MIN:
+            logger.warning(
+                "[%s] %s nurodė neteisingą trukmę /add komandoje: '%s'",
+                guild_str,
+                interaction.user,
+                duration,
+            )
             await interaction.response.send_message(
-                "Neteisingas `laikas` formatas arba viršyta 14 dienų riba.\n"
+                "Neteisingas `duration` formatas arba viršyta 14 dienų riba.\n"
                 "Naudokite pvz.: `30m`, `2h`, `3d`, `14d` arba skaičių minutėmis (`1`–`20160`).",
                 ephemeral=True,
             )
@@ -834,11 +1008,17 @@ async def create_temp_channels(
     is_private = False
     allowed_members: list[discord.Member] = []
     allowed_roles: list[discord.Role] = []
-    if zmones is not None and zmones.strip():
+    if members is not None and members.strip():
         parsed_members, parsed_roles, unresolved = await parse_targets_from_text(
-            interaction.guild, zmones
+            interaction.guild, members
         )
         if unresolved:
+            logger.warning(
+                "[%s] %s /add komandoje nurodė neatpažintus taikinius: %s",
+                guild_str,
+                interaction.user,
+                unresolved,
+            )
             await interaction.response.send_message(
                 f"Nepavyko atpažinti šių vartotojų ar rolių: {', '.join(unresolved)}.\n"
                 "Paminėkite juos naudojant `@vartotojas` arba `@rolė`.",
@@ -930,6 +1110,12 @@ async def create_temp_channels(
         text_channel = await interaction.guild.create_text_channel(**create_text_kwargs)
         voice_channel = await interaction.guild.create_voice_channel(**create_voice_kwargs)
     except discord.Forbidden:
+        logger.error(
+            "[%s] Trūksta Discord teisių sukurti laikinus kanalus '%s' (private=%s)",
+            guild_str,
+            clean_title,
+            is_private,
+        )
         perm_hint = (
             "**Manage Channels** ir **Manage Roles** (Manage Permissions)"
             if is_private
@@ -941,6 +1127,12 @@ async def create_temp_channels(
         )
         return
     except Exception as exc:
+        logger.exception(
+            "[%s] Klaida kuriant laikinus kanalus '%s': %s",
+            guild_str,
+            clean_title,
+            exc,
+        )
         await interaction.followup.send(
             f"Nepavyko sukurti kanalų: `{exc}`",
             ephemeral=True,
@@ -983,6 +1175,19 @@ async def create_temp_channels(
         )
         await db.commit()
 
+    logger.info(
+        "[%s] Sukurti laikini kanalai '%s' (TC=%s, VC=%s, timeout=%d min., private=%s, nariai=%d, rolės=%d) — sukūrė %s",
+        guild_str,
+        clean_title,
+        text_channel.id,
+        voice_channel.id,
+        effective_timeout,
+        is_private,
+        len(allowed_members),
+        len(allowed_roles),
+        interaction.user,
+    )
+
     duration_label = format_duration_lt(effective_timeout)
     cat_note = f"\n• Kategorija: **{category.name}**" if category else ""
     access_note = (
@@ -1000,18 +1205,18 @@ async def create_temp_channels(
 
 
 @app_commands.command(
-    name="prideti_zmones",
+    name="add_members",
     description="Prideda pasirinktus žmones arba roles į laikiną teksto ir balso kanalą",
 )
 @app_commands.describe(
-    zmones="Žmonės ir (arba) rolės, kuriuos norite pridėti (pvz.: @Jonas @Grupė)",
-    kanalas="Laikinas kanalas (jei nenurodyta, naudojamas dabartinis kanalas)",
+    members="Žmonės ir (arba) rolės, kuriuos norite pridėti (pvz.: @Jonas @Grupė)",
+    channel="Laikinas kanalas (jei nenurodyta, naudojamas dabartinis kanalas)",
 )
 @app_commands.guild_only()
 async def add_temp_members_command(
     interaction: discord.Interaction,
-    zmones: str,
-    kanalas: discord.TextChannel | discord.VoiceChannel | None = None,
+    members: str,
+    channel: discord.TextChannel | discord.VoiceChannel | None = None,
 ):
     if not interaction.guild or not isinstance(interaction.user, discord.Member):
         await interaction.response.send_message(
@@ -1019,7 +1224,8 @@ async def add_temp_members_command(
         )
         return
 
-    target_id = kanalas.id if kanalas is not None else interaction.channel_id
+    guild_str = fmt_guild(interaction.guild)
+    target_id = channel.id if channel is not None else interaction.channel_id
     if not target_id:
         await interaction.response.send_message(
             "Nepavyko nustatyti kanalo.", ephemeral=True
@@ -1027,7 +1233,7 @@ async def add_temp_members_command(
         return
 
     parsed_members, parsed_roles, unresolved = await parse_targets_from_text(
-        interaction.guild, zmones
+        interaction.guild, members
     )
     if unresolved:
         await interaction.response.send_message(
@@ -1077,6 +1283,13 @@ async def add_temp_members_command(
         tc.permissions_for(interaction.user).view_channel
         or interaction.user.guild_permissions.manage_channels
     ):
+        logger.warning(
+            "[%s] %s bandė pridėti narius į kanalą '%s' (%s) neturėdamas prieigos",
+            guild_str,
+            interaction.user,
+            row["name"],
+            tc.id,
+        )
         await interaction.response.send_message(
             "Neturite prieigos prie šio laikino kanalo.", ephemeral=True
         )
@@ -1096,12 +1309,24 @@ async def add_temp_members_command(
             )
         )
     except discord.Forbidden:
+        logger.error(
+            "[%s] Trūksta teisių atnaujinti kanalo '%s' (%s) leidimus",
+            guild_str,
+            row["name"],
+            tc.id,
+        )
         await interaction.followup.send(
             "Neturiu teisės keisti kanalo leidimų. Suteikite botui **Manage Channels** ir **Manage Roles** teises.",
             ephemeral=True,
         )
         return
     except Exception as exc:
+        logger.exception(
+            "[%s] Klaida atnaujinant kanalo '%s' prieigą: %s",
+            guild_str,
+            row["name"],
+            exc,
+        )
         await interaction.followup.send(
             f"Nepavyko atnaujinti kanalo prieigos: `{exc}`",
             ephemeral=True,
@@ -1134,6 +1359,15 @@ async def add_temp_members_command(
 
     if newly_added_members or newly_added_roles:
         added_mentions = format_targets_list(newly_added_members, newly_added_roles)
+        logger.info(
+            "[%s] %s pridėjo prie laikino kanalo '%s' (TC=%s): nariai=%s, rolės=%s",
+            guild_str,
+            interaction.user,
+            row["name"],
+            tc.id,
+            [str(m) for m in newly_added_members],
+            [r.name for r in newly_added_roles],
+        )
         notice_embed = discord.Embed(
             description=f"👥 {interaction.user.mention} suteikė prieigą prie šių kanalų: {added_mentions}",
             color=discord.Color.blurple(),
@@ -1151,19 +1385,19 @@ async def add_temp_members_command(
 
 
 @app_commands.command(
-    name="pratesti",
+    name="extend",
     description="Pratęsia laikino kanalo gyvavimo terminą (iki 14 dienų)",
 )
 @app_commands.describe(
-    laikas="Naujas neaktyvumo terminas (pvz.: 2h, 3d, 14d arba minutėmis: 120; maks. 14 d.)",
-    kanalas="Laikinas kanalas (jei nenurodyta, pratęsiamas dabartinis kanalas)",
+    duration="Naujas neaktyvumo terminas (pvz.: 2h, 3d, 14d arba minutėmis: 120; maks. 14 d.)",
+    channel="Laikinas kanalas (jei nenurodyta, pratęsiamas dabartinis kanalas)",
 )
-@app_commands.autocomplete(laikas=duration_autocomplete)
+@app_commands.autocomplete(duration=duration_autocomplete)
 @app_commands.guild_only()
 async def extend_temp_channel(
     interaction: discord.Interaction,
-    laikas: str,
-    kanalas: discord.TextChannel | discord.VoiceChannel | None = None,
+    duration: str,
+    channel: discord.TextChannel | discord.VoiceChannel | None = None,
 ):
     if not interaction.guild:
         await interaction.response.send_message(
@@ -1171,16 +1405,17 @@ async def extend_temp_channel(
         )
         return
 
-    new_timeout = parse_duration_minutes(laikas)
+    guild_str = fmt_guild(interaction.guild)
+    new_timeout = parse_duration_minutes(duration)
     if new_timeout is None or new_timeout < 1 or new_timeout > MAX_TEMP_TIMEOUT_MIN:
         await interaction.response.send_message(
-            "Neteisingas `laikas` formatas arba viršyta 14 dienų riba.\n"
+            "Neteisingas `duration` formatas arba viršyta 14 dienų riba.\n"
             "Naudokite pvz.: `30m`, `2h`, `3d`, `14d` arba skaičių minutėmis (`1`–`20160`).",
             ephemeral=True,
         )
         return
 
-    target_id = kanalas.id if kanalas is not None else interaction.channel_id
+    target_id = channel.id if channel is not None else interaction.channel_id
     if not target_id:
         await interaction.response.send_message(
             "Nepavyko nustatyti kanalo.", ephemeral=True
@@ -1201,7 +1436,7 @@ async def extend_temp_channel(
         if not row:
             await interaction.response.send_message(
                 "Nurodytas kanalas nėra laikinas arba jau yra uždarytas. "
-                "Vykdykite `/pratesti` laikiname teksto kanale arba pasirinkite jį parametre `kanalas`.",
+                "Vykdykite `/extend` laikiname teksto kanale arba pasirinkite jį parametre `channel`.",
                 ephemeral=True,
             )
             return
@@ -1222,6 +1457,15 @@ async def extend_temp_channel(
             (new_timeout, new_empty_since, row["id"]),
         )
         await db.commit()
+
+    logger.info(
+        "[%s] %s pratęsė laikino kanalo '%s' (TC=%s) terminą iki %d min.",
+        guild_str,
+        interaction.user,
+        row["name"],
+        row["text_channel_id"],
+        new_timeout,
+    )
 
     duration_label = format_duration_lt(new_timeout)
     tc = interaction.guild.get_channel(row["text_channel_id"])
@@ -1310,6 +1554,11 @@ class ConfigGroup(app_commands.Group):
         if role_id and any(r.id == role_id for r in interaction.user.roles):
             return True
 
+        logger.warning(
+            "[%s] %s bandė pasiekti /config be reikiamų teisių",
+            fmt_guild(interaction.guild),
+            interaction.user,
+        )
         role_hint = (
             f" arba rolės <@&{role_id}>"
             if role_id and interaction.guild.get_role(role_id)
@@ -1430,6 +1679,12 @@ class ConfigGroup(app_commands.Group):
             await db.commit()
             embed = await self._build_status_embed(db, interaction.guild)
 
+        logger.info(
+            "[%s] %s pakeitė boto būsenos tekstą į: %r",
+            fmt_guild(interaction.guild),
+            interaction.user,
+            clean_status,
+        )
         await self.bot.apply_custom_status(clean_status)
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
@@ -1471,19 +1726,25 @@ class ConfigGroup(app_commands.Group):
             await db.commit()
             embed = await self._build_status_embed(db, interaction.guild)
 
+        logger.info(
+            "[%s] %s pakeitė /config valdymo rolę į: %s",
+            fmt_guild(interaction.guild),
+            interaction.user,
+            f"{role.name} ({role.id})" if role else "None",
+        )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(
-        name="kategorija",
+        name="category",
         description="Nustato kategoriją, kurioje atsiras nauji laikini kanalai",
     )
     @app_commands.describe(
-        kategorija="Pasirinkite kategoriją (palikite tuščią, jei norite kurti be kategorijos)",
+        category="Pasirinkite kategoriją (palikite tuščią, jei norite kurti be kategorijos)",
     )
     async def set_category(
         self,
         interaction: discord.Interaction,
-        kategorija: discord.CategoryChannel | None = None,
+        category: discord.CategoryChannel | None = None,
     ):
         if not interaction.guild:
             await interaction.response.send_message(
@@ -1491,7 +1752,7 @@ class ConfigGroup(app_commands.Group):
             )
             return
 
-        category_id = kategorija.id if kategorija is not None else None
+        category_id = category.id if category is not None else None
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute(
                 """
@@ -1504,10 +1765,16 @@ class ConfigGroup(app_commands.Group):
             await db.commit()
             embed = await self._build_status_embed(db, interaction.guild)
 
+        logger.info(
+            "[%s] %s pakeitė laikinų kanalų kategoriją į: %s",
+            fmt_guild(interaction.guild),
+            interaction.user,
+            f"{category.name} ({category.id})" if category else "None",
+        )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(
-        name="laikas",
+        name="timeout",
         description="Nustato, po kiek minučių neaktyvumo (VC ir teksto kanale) ištrinti kanalus",
     )
     @app_commands.describe(
@@ -1536,10 +1803,16 @@ class ConfigGroup(app_commands.Group):
             await db.commit()
             embed = await self._build_status_embed(db, interaction.guild)
 
+        logger.info(
+            "[%s] %s pakeitė numatytąjį neaktyvumo laiką į %d min.",
+            fmt_guild(interaction.guild),
+            interaction.user,
+            minutes,
+        )
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
     @app_commands.command(
-        name="perziura",
+        name="view",
         description="Parodo dabartinius boto ir laikinų kanalų nustatymus",
     )
     async def view_config(self, interaction: discord.Interaction):
@@ -1562,6 +1835,82 @@ class ConfigGroup(app_commands.Group):
 
         await interaction.response.send_message(embed=embed, ephemeral=True)
 
+    @app_commands.command(
+        name="logs",
+        description="Parodo išsamius boto žurnalo įrašus (logs)",
+    )
+    @app_commands.describe(
+        lines="Kiek paskutinių žurnalo eilučių parodyti (5–100; numatyta: 25)",
+        level="Filtruoti pagal minimalų žurnalo lygį (numatyta: ALL)",
+        as_file="Atsiųsti žurnalą kaip .txt failą (numatyta: False)",
+    )
+    @app_commands.choices(
+        level=[
+            app_commands.Choice(name="Visi (ALL)", value="DEBUG"),
+            app_commands.Choice(name="INFO ir aukštesni", value="INFO"),
+            app_commands.Choice(name="WARNING ir klaidos", value="WARNING"),
+            app_commands.Choice(name="Tik klaidos (ERROR)", value="ERROR"),
+        ]
+    )
+    async def view_logs(
+        self,
+        interaction: discord.Interaction,
+        lines: app_commands.Range[int, 5, 100] = 25,
+        level: str = "DEBUG",
+        as_file: bool = False,
+    ):
+        if not interaction.guild:
+            await interaction.response.send_message(
+                "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+            )
+            return
+
+        min_level = getattr(logging, level.upper(), logging.DEBUG)
+        logger.debug(
+            "[%s] %s peržiūrėjo /config logs (lines=%d, level=%s, as_file=%s)",
+            fmt_guild(interaction.guild),
+            interaction.user,
+            lines,
+            level.upper(),
+            as_file,
+        )
+
+        entries = memory_log_handler.get_logs(limit=lines, min_level=min_level)
+        if not entries:
+            await interaction.response.send_message(
+                f"Žurnalo įrašų su lygiu `{level.upper()}` (arba aukštesniu) nerasta.",
+                ephemeral=True,
+            )
+            return
+
+        full_text = "\n".join(entries)
+        level_label = "ALL" if level.upper() == "DEBUG" else level.upper()
+
+        if as_file or len(full_text) > 3800:
+            ts_tag = datetime.now(LOCAL_TZ).strftime("%Y%m%d_%H%M%S")
+            buf = io.BytesIO(full_text.encode("utf-8"))
+            file = discord.File(buf, filename=f"bot_logs_{ts_tag}.txt")
+            await interaction.response.send_message(
+                content=(
+                    f"Pateikiami paskutiniai **{len(entries)}** žurnalo įrašai "
+                    f"(filtras: `{level_label}`, konsolės lygis: `{LOG_LEVEL_NAME}`):"
+                ),
+                file=file,
+                ephemeral=True,
+            )
+            return
+
+        safe_block = full_text.replace("```", "'''")
+        embed = discord.Embed(
+            title=f"Boto žurnalas (paskutiniai {len(entries)} įrašai | {level_label})",
+            description=f"```log\n{safe_block}\n```",
+            color=discord.Color.dark_grey(),
+        )
+        embed.set_footer(
+            text=f"Docker konsolės lygis: {LOG_LEVEL_NAME} • Atmintyje saugoma: {len(memory_log_handler.records)}/500"
+        )
+        await interaction.response.send_message(embed=embed, ephemeral=True)
+
 
 class MoodleBot(commands.Bot):
     def __init__(self):
@@ -1576,6 +1925,13 @@ class MoodleBot(commands.Bot):
 
     async def setup_hook(self):
         os.makedirs(os.path.dirname(DB_PATH), exist_ok=True)
+        setup_file_logging()
+        logger.info(
+            "Inicijuojama duomenų bazė (%s) ir failinis žurnalas (%s)",
+            DB_PATH,
+            LOG_FILE_PATH,
+        )
+
         async with aiosqlite.connect(DB_PATH) as db:
             await db.execute(
                 """
@@ -1657,12 +2013,19 @@ class MoodleBot(commands.Bot):
 
             await db.commit()
 
-        await self.tree.sync()
+        synced = await self.tree.sync()
+        logger.info("Sinchronizuota %d Discord slash komandų", len(synced))
         self.periodic_check.start()
         self.cleanup_temp_channels.start()
 
     async def on_ready(self):
-        logger.info("Prisijungta kaip %s (ID: %s)", self.user, self.user.id)
+        logger.info(
+            "Botas prisijungė kaip %s (ID: %s) | Serverių: %d | Tikrinimo intervalas: %d min.",
+            self.user,
+            self.user.id,
+            len(self.guilds),
+            CHECK_INTERVAL,
+        )
         self.tree.on_error = self.on_app_command_error
         await self.reconcile_temp_channels_on_startup()
         await self.restore_custom_status()
@@ -1674,8 +2037,9 @@ class MoodleBot(commands.Bot):
         try:
             activity = discord.CustomActivity(name=status_text) if status_text else None
             await self.change_presence(activity=activity)
+            logger.debug("Boto būsenos tekstas atnaujintas: %r", status_text)
         except Exception as exc:
-            logger.debug("Nepavyko atnaujinti boto statuso: %s", exc)
+            logger.warning("Nepavyko atnaujinti boto statuso: %s", exc)
 
     async def restore_custom_status(self):
         """Paleidus botą atkuria duomenų bazėje išsaugotą būsenos tekstą."""
@@ -1689,12 +2053,23 @@ class MoodleBot(commands.Bot):
             ) as cursor:
                 row = await cursor.fetchone()
 
+        if row:
+            logger.info("Atkuriamas išsaugotas boto statusas: %r", row[0])
         await self.apply_custom_status(row[0] if row else None)
 
     async def on_app_command_error(
         self, interaction: discord.Interaction, error: app_commands.AppCommandError
     ):
+        guild_str = fmt_guild(interaction.guild, interaction.guild_id)
+        cmd_name = interaction.command.qualified_name if interaction.command else "nežinoma"
+
         if isinstance(error, app_commands.CheckFailure):
+            logger.warning(
+                "[%s] %s nepraėjo teisių patikros komandai /%s",
+                guild_str,
+                interaction.user,
+                cmd_name,
+            )
             if not interaction.response.is_done():
                 await interaction.response.send_message(
                     "Neturite teisės vykdyti šios komandos.", ephemeral=True
@@ -1702,13 +2077,26 @@ class MoodleBot(commands.Bot):
             return
 
         if isinstance(error, app_commands.TransformerError):
+            logger.warning(
+                "[%s] TransformerError komandoje /%s (naudotojas %s): %s",
+                guild_str,
+                cmd_name,
+                interaction.user,
+                error,
+            )
             msg = (
                 "Nepavyko atpažinti pasirinkto kanalo arba kategorijos. Įsitikinkite, kad:\n"
                 "• Komandą vykdote serveryje, o ne DM;\n"
                 "• Botas turi teisę **View Channel** šiame kanale arba kategorijoje."
             )
         else:
-            logger.exception("Komandos klaida:", exc_info=error)
+            logger.exception(
+                "[%s] Klaida vykdant komandą /%s (naudotojas %s):",
+                guild_str,
+                cmd_name,
+                interaction.user,
+                exc_info=error,
+            )
             msg = f"Įvyko klaida vykdant komandą: `{error}`"
 
         if interaction.response.is_done():
@@ -1725,6 +2113,7 @@ class MoodleBot(commands.Bot):
         ):
             return
 
+        guild_str = fmt_guild(interaction.guild)
         data = interaction.data or {}
         custom_id = data.get("custom_id")
 
@@ -1746,6 +2135,14 @@ class MoodleBot(commands.Bot):
                 await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
                 await db.commit()
 
+            logger.info(
+                "[%s] %s rankiniu būdu uždarė laikinus kanalus '%s' (TC=%s, VC=%s)",
+                guild_str,
+                interaction.user,
+                row["name"],
+                row["text_channel_id"],
+                row["voice_channel_id"],
+            )
             await interaction.response.send_message(
                 "Kanalai uždaromi...", ephemeral=True
             )
@@ -1837,12 +2234,24 @@ class MoodleBot(commands.Bot):
                     )
                 )
             except discord.Forbidden:
+                logger.error(
+                    "[%s] Trūksta teisių pakeisti kanalo '%s' (%s) leidimus per meniu",
+                    guild_str,
+                    row["name"],
+                    tc.id,
+                )
                 await interaction.followup.send(
                     "Neturiu teisės keisti kanalo leidimų. Suteikite botui **Manage Channels** ir **Manage Roles** teises.",
                     ephemeral=True,
                 )
                 return
             except Exception as exc:
+                logger.exception(
+                    "[%s] Klaida atnaujinant kanalo '%s' prieigą per meniu: %s",
+                    guild_str,
+                    row["name"],
+                    exc,
+                )
                 await interaction.followup.send(
                     f"Nepavyko atnaujinti kanalo prieigos: `{exc}`",
                     ephemeral=True,
@@ -1878,6 +2287,15 @@ class MoodleBot(commands.Bot):
                 added_mentions = format_targets_list(
                     newly_added_members, newly_added_roles
                 )
+                logger.info(
+                    "[%s] %s per kortelės meniu pridėjo į '%s' (TC=%s): nariai=%s, rolės=%s",
+                    guild_str,
+                    interaction.user,
+                    row["name"],
+                    tc.id,
+                    [str(m) for m in newly_added_members],
+                    [r.name for r in newly_added_roles],
+                )
                 notice_embed = discord.Embed(
                     description=f"👥 {interaction.user.mention} suteikė prieigą prie šių kanalų: {added_mentions}",
                     color=discord.Color.blurple(),
@@ -1905,7 +2323,7 @@ class MoodleBot(commands.Bot):
                 db.row_factory = aiosqlite.Row
                 async with db.execute(
                     """
-                    SELECT id, voice_channel_id
+                    SELECT id, name, voice_channel_id
                     FROM temp_channels
                     WHERE guild_id = ? AND text_channel_id = ?
                     """,
@@ -1924,6 +2342,13 @@ class MoodleBot(commands.Bot):
                         (new_empty_since, row["id"]),
                     )
                     await db.commit()
+                    logger.debug(
+                        "[%s] Žinutė laikiname kanale '%s' (TC=%s) iš %s atnaujino neaktyvumo laikmatį",
+                        fmt_guild(message.guild),
+                        row["name"],
+                        message.channel.id,
+                        message.author,
+                    )
 
         await self.process_commands(message)
 
@@ -1935,22 +2360,45 @@ class MoodleBot(commands.Bot):
             async with db.execute("SELECT * FROM temp_channels") as cursor:
                 rows = await cursor.fetchall()
 
+            logger.info("Sutikrinami laikini kanalai paleidimo metu (rasta DB: %d)", len(rows))
+
             for row in rows:
                 guild = self.get_guild(row["guild_id"])
+                guild_str = fmt_guild(guild, row["guild_id"])
                 if not guild:
+                    logger.warning("[%s] Serveris nepasiekiamas sutikrinant kanalą '%s'", guild_str, row["name"])
                     continue
                 vc = guild.get_channel(row["voice_channel_id"])
                 if not isinstance(vc, discord.VoiceChannel):
+                    logger.info(
+                        "[%s] Laikinas VC %s ('%s') nebeegzistuoja — šalinamas iš DB",
+                        guild_str,
+                        row["voice_channel_id"],
+                        row["name"],
+                    )
                     await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
                     continue
 
                 human_count = sum(1 for m in vc.members if not m.bot)
                 if human_count > 0:
+                    logger.debug(
+                        "[%s] Laikinas VC '%s' (%s) aktyvus (%d dalyviai)",
+                        guild_str,
+                        row["name"],
+                        vc.id,
+                        human_count,
+                    )
                     await db.execute(
                         "UPDATE temp_channels SET empty_since = NULL WHERE id = ?",
                         (row["id"],),
                     )
                 elif row["empty_since"] is None:
+                    logger.debug(
+                        "[%s] Laikinas VC '%s' (%s) tuščias — paleistas ištrynimo laikmatis",
+                        guild_str,
+                        row["name"],
+                        vc.id,
+                    )
                     await db.execute(
                         "UPDATE temp_channels SET empty_since = ? WHERE id = ?",
                         (now_ts, row["id"]),
@@ -1969,23 +2417,48 @@ class MoodleBot(commands.Bot):
 
         affected_channels = [ch for ch in (before.channel, after.channel) if ch is not None]
         now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+        guild_str = fmt_guild(member.guild)
 
         async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
             for vc in affected_channels:
+                async with db.execute(
+                    "SELECT id, name FROM temp_channels WHERE voice_channel_id = ?",
+                    (vc.id,),
+                ) as cursor:
+                    tc_row = await cursor.fetchone()
+                if tc_row is None:
+                    continue
+
                 human_count = sum(1 for m in vc.members if not m.bot)
                 if human_count > 0:
                     await db.execute(
-                        "UPDATE temp_channels SET empty_since = NULL WHERE voice_channel_id = ?",
-                        (vc.id,),
+                        "UPDATE temp_channels SET empty_since = NULL WHERE id = ?",
+                        (tc_row["id"],),
+                    )
+                    logger.debug(
+                        "[%s] %s pakeitė būseną laikiname VC '%s' (%s) — aktyvių dalyvių: %d",
+                        guild_str,
+                        member,
+                        tc_row["name"],
+                        vc.id,
+                        human_count,
                     )
                 else:
                     await db.execute(
                         """
                         UPDATE temp_channels
                         SET empty_since = COALESCE(empty_since, ?)
-                        WHERE voice_channel_id = ?
+                        WHERE id = ?
                         """,
-                        (now_ts, vc.id),
+                        (now_ts, tc_row["id"]),
+                    )
+                    logger.info(
+                        "[%s] Laikinas VC '%s' (%s) liko tuščias (paskutinis išėjo %s) — pradėtas neaktyvumo skaičiavimas",
+                        guild_str,
+                        tc_row["name"],
+                        vc.id,
+                        member,
                     )
             await db.commit()
 
@@ -1996,17 +2469,19 @@ class MoodleBot(commands.Bot):
         voice_channel_id: int,
         reason: str,
     ):
+        guild_str = fmt_guild(guild)
         for ch_id in (voice_channel_id, text_channel_id):
             ch = guild.get_channel(ch_id)
             if ch is not None:
                 try:
                     await ch.delete(reason=reason)
+                    logger.debug("[%s] Ištrintas kanalas #%s (%s)", guild_str, ch.name, ch_id)
                 except discord.NotFound:
-                    pass
+                    logger.debug("[%s] Kanalas %s jau buvo ištrintas", guild_str, ch_id)
                 except discord.Forbidden:
-                    logger.warning("Trūksta teisių ištrinti kanalą %s", ch_id)
+                    logger.warning("[%s] Trūksta teisių ištrinti kanalą %s", guild_str, ch_id)
                 except Exception as exc:
-                    logger.error("Klaida trinant kanalą %s: %s", ch_id, exc)
+                    logger.error("[%s] Klaida trinant kanalą %s: %s", guild_str, ch_id, exc)
 
     @tasks.loop(minutes=1)
     async def cleanup_temp_channels(self):
@@ -2026,6 +2501,7 @@ class MoodleBot(commands.Bot):
 
             for row in rows:
                 guild = self.get_guild(row["guild_id"])
+                guild_str = fmt_guild(guild, row["guild_id"])
                 if not guild:
                     continue
 
@@ -2033,11 +2509,25 @@ class MoodleBot(commands.Bot):
                 tc = guild.get_channel(row["text_channel_id"])
 
                 if vc is None and tc is None:
+                    logger.info(
+                        "[%s] Abu laikini kanalai '%s' (TC=%s, VC=%s) jau nebeegzistuoja — valoma DB",
+                        guild_str,
+                        row["name"],
+                        row["text_channel_id"],
+                        row["voice_channel_id"],
+                    )
                     await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
                     await db.commit()
                     continue
 
                 if not isinstance(vc, discord.VoiceChannel):
+                    logger.info(
+                        "[%s] Laikinas balso kanalas %s ('%s') nerastas — ištrinamas ir susietas teksto kanalas %s",
+                        guild_str,
+                        row["voice_channel_id"],
+                        row["name"],
+                        row["text_channel_id"],
+                    )
                     await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
                     await db.commit()
                     await self.delete_channel_pair(
@@ -2067,7 +2557,17 @@ class MoodleBot(commands.Bot):
                     await db.commit()
                     continue
 
-                if now_ts - empty_since >= row["timeout_min"] * 60:
+                inactive_sec = now_ts - empty_since
+                if inactive_sec >= row["timeout_min"] * 60:
+                    logger.info(
+                        "[%s] Automatiškai ištrinami neaktyvūs laikini kanalai '%s' (TC=%s, VC=%s, neaktyvūs %d min., riba %d min.)",
+                        guild_str,
+                        row["name"],
+                        row["text_channel_id"],
+                        row["voice_channel_id"],
+                        inactive_sec // 60,
+                        row["timeout_min"],
+                    )
                     await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
                     await db.commit()
                     await self.delete_channel_pair(
@@ -2091,6 +2591,7 @@ class MoodleBot(commands.Bot):
 
     async def check_feeds(self):
         if self._check_lock.locked():
+            logger.debug("Moodle šaltinių tikrinimas jau vyksta — praleidžiama")
             return
 
         async with self._check_lock:
@@ -2099,18 +2600,29 @@ class MoodleBot(commands.Bot):
                 async with db.execute("SELECT * FROM feeds") as cursor:
                     feeds = await cursor.fetchall()
 
+                if not feeds:
+                    logger.debug("Moodle šaltinių tikrinimas: sukonfigūruotų šaltinių nėra")
+                    return
+
+                logger.info("Pradedamas Moodle šaltinių tikrinimas (iš viso: %d)", len(feeds))
                 now = datetime.now(LOCAL_TZ)
+                sent_total = 0
 
                 for feed in feeds:
+                    guild = self.get_guild(feed["guild_id"])
+                    guild_str = fmt_guild(guild, feed["guild_id"])
                     channel = self.get_channel(feed["channel_id"])
                     if channel is None:
                         try:
                             channel = await self.fetch_channel(feed["channel_id"])
-                        except Exception:
+                        except Exception as exc:
                             logger.warning(
-                                "Nepavyko rasti kanalo %s (feed %s)",
+                                "[%s] Nepavyko rasti kanalo %s šaltiniui ID=%s ('%s'): %s",
+                                guild_str,
                                 feed["channel_id"],
                                 feed["id"],
+                                feed["name"],
+                                exc,
                             )
                             continue
 
@@ -2125,14 +2637,23 @@ class MoodleBot(commands.Bot):
                         events = await fetch_and_parse_ics(feed["url"])
                         await save_known_courses(feed["guild_id"], events)
                     except Exception as exc:
-                        logger.error("Klaida tikrinant feed %s: %s", feed["id"], exc)
+                        logger.error(
+                            "[%s] Klaida tikrinant Moodle šaltinį ID=%s '%s' (%s): %s",
+                            guild_str,
+                            feed["id"],
+                            feed["name"],
+                            mask_url(feed["url"]),
+                            exc,
+                        )
                         continue
 
+                    upcoming_in_feed = 0
                     for ev in events:
                         seconds_left = (ev["deadline"] - now).total_seconds()
                         if seconds_left <= 0:
                             continue
 
+                        upcoming_in_feed += 1
                         days_left_ceil = math.ceil(seconds_left / 86400)
                         deadline_ts = int(ev["deadline"].timestamp())
 
@@ -2152,9 +2673,29 @@ class MoodleBot(commands.Bot):
                             already_sent = await c.fetchone()
 
                         if not already_sent:
-                            await self.send_deadline_embed(
-                                channel, feed["name"], ev, active_threshold, days_left_ceil
-                            )
+                            try:
+                                await self.send_deadline_embed(
+                                    channel, feed["name"], ev, active_threshold, days_left_ceil
+                                )
+                                sent_total += 1
+                                logger.info(
+                                    "[%s] Išsiųstas Moodle priminimas: '%s' (modulis='%s', liko ~%d d., riba=%d d., kanalas=%s)",
+                                    guild_str,
+                                    ev["summary"],
+                                    ev["course"] or "-",
+                                    days_left_ceil,
+                                    active_threshold,
+                                    feed["channel_id"],
+                                )
+                            except Exception as exc:
+                                logger.error(
+                                    "[%s] Nepavyko išsiųsti Moodle priminimo '%s' į kanalą %s: %s",
+                                    guild_str,
+                                    ev["summary"],
+                                    feed["channel_id"],
+                                    exc,
+                                )
+                                continue
 
                         for t in triggered:
                             await db.execute(
@@ -2166,6 +2707,20 @@ class MoodleBot(commands.Bot):
                                 (feed["id"], ev["uid"], t, deadline_ts),
                             )
                         await db.commit()
+
+                    logger.debug(
+                        "[%s] Patikrintas šaltinis ID=%s '%s': iš viso įvykių=%d, būsimų=%d",
+                        guild_str,
+                        feed["id"],
+                        feed["name"],
+                        len(events),
+                        upcoming_in_feed,
+                    )
+
+                logger.info(
+                    "Moodle šaltinių tikrinimas baigtas (išsiųsta naujų priminimų: %d)",
+                    sent_total,
+                )
 
     async def send_deadline_embed(
         self,
@@ -2206,4 +2761,4 @@ if __name__ == "__main__":
     if not DISCORD_TOKEN:
         raise RuntimeError("Nenurodytas DISCORD_TOKEN aplinkos kintamasis.")
     bot = MoodleBot()
-    bot.run(DISCORD_TOKEN)
+    bot.run(DISCORD_TOKEN, log_handler=None)
