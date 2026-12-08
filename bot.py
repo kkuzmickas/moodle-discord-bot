@@ -982,6 +982,66 @@ async def fetch_guild_manual_events(guild_id: int, now: datetime) -> list[dict]:
     return manual_events
 
 
+ASSESSMENT_TYPE_CHOICES = [
+    app_commands.Choice(name="Lab work (Laboratorinis darbas)", value="Laboratorinis darbas"),
+    app_commands.Choice(name="Colloquium (Kolokviumas)", value="Kolokviumas"),
+    app_commands.Choice(name="Test (Kontrolinis darbas)", value="Kontrolinis darbas"),
+    app_commands.Choice(name="Midterm exam (Tarpinis egzaminas)", value="Tarpinis egzaminas"),
+    app_commands.Choice(
+        name="Final exam (Pagrindinis galutinis atsiskaitymas)",
+        value="Pagrindinis galutinis atsiskaitymas",
+    ),
+    app_commands.Choice(
+        name="Practical / Exercise (Pratybos / Praktinis darbas)",
+        value="Pratybos / Praktinis darbas",
+    ),
+    app_commands.Choice(
+        name="Project / Homework (Projektas / Namų darbas)",
+        value="Projektas / Namų darbas",
+    ),
+    app_commands.Choice(name="Other (Kita)", value="Kita"),
+]
+
+
+async def apply_assessment_overrides(guild_id: int, events: list[dict]) -> list[dict]:
+    """Pritaiko rankiniu būdu redaguotus laukus automatiniams Moodle (.ics) atsiskaitymams."""
+    if not events:
+        return []
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT event_uid, module_name, title, deadline_ts, description
+            FROM assessment_overrides
+            WHERE guild_id = ?
+            """,
+            (guild_id,),
+        ) as cursor:
+            rows = await cursor.fetchall()
+
+    if not rows:
+        return [dict(ev) for ev in events]
+
+    overrides_by_uid = {row["event_uid"]: row for row in rows}
+    result: list[dict] = []
+    for ev in events:
+        updated = dict(ev)
+        ov = overrides_by_uid.get(ev.get("uid", ""))
+        if ov is not None:
+            if ov["module_name"] is not None:
+                updated["course"] = ov["module_name"]
+            if ov["title"] is not None:
+                updated["summary"] = ov["title"]
+            if ov["deadline_ts"] is not None:
+                updated["deadline"] = datetime.fromtimestamp(ov["deadline_ts"], tz=LOCAL_TZ)
+            if ov["description"] is not None:
+                updated["description"] = ov["description"]
+        result.append(updated)
+
+    return result
+
+
 class LinkTimetableModal(discord.ui.Modal, title="Link Personal KTU Timetable"):
     student_input = discord.ui.TextInput(
         label="KTU Student Code or Full .ics URL",
@@ -1925,13 +1985,19 @@ class MoodleGroup(app_commands.Group):
 
         for feed in feeds:
             try:
-                events = await fetch_and_parse_ics(feed["url"])
+                raw_events = await fetch_and_parse_ics(feed["url"])
                 if interaction.guild_id:
-                    await save_known_courses(interaction.guild_id, events)
+                    await save_known_courses(interaction.guild_id, raw_events)
+                    events = await apply_assessment_overrides(interaction.guild_id, raw_events)
+                else:
+                    events = raw_events
+
                 for ev in events:
                     delta = ev["deadline"] - now
                     if 0 <= delta.total_seconds() <= days * 86400:
-                        collected.append((ev["deadline"], feed["name"], ev))
+                        ev_copy = dict(ev)
+                        ev_copy["feed_name"] = feed["name"]
+                        collected.append((ev_copy["deadline"], feed["name"], ev_copy))
             except Exception as exc:
                 logger.warning(
                     "[%s] Klaida nuskaitant feed ID=%s (%s): %s",
@@ -1952,10 +2018,10 @@ class MoodleGroup(app_commands.Group):
         lines = []
         for deadline, feed_name, ev in collected[:15]:
             ts = int(deadline.timestamp())
-            course_tag = f"[{ev['course']}] " if ev["course"] else ""
+            source_label = ev.get("course") or feed_name
             lines.append(
-                f"• **{course_tag}{ev['summary']}**\n"
-                f"  Terminas: <t:{ts}:F> (<t:{ts}:R>)"
+                f"• **{ev['summary']}**\n"
+                f"  Modulis / šaltinis: {source_label} | Terminas: <t:{ts}:F> (<t:{ts}:R>)"
             )
 
         embed = discord.Embed(
@@ -1989,11 +2055,272 @@ async def course_name_autocomplete(
     return [app_commands.Choice(name=row[0][:100], value=row[0][:100]) for row in rows]
 
 
+def _make_ics_choice_value(uid: str) -> str:
+    """Sukuria iki 100 simbolių ilgio pasirinkimo reikšmę Moodle įvykiui."""
+    direct = f"ics:{uid}"
+    if len(direct) <= 100:
+        return direct
+    digest = hashlib.sha256(uid.encode("utf-8")).hexdigest()[:32]
+    return f"ics_sha:{digest}"
+
+
+async def assessment_edit_autocomplete(
+    interaction: discord.Interaction, current: str
+) -> list[app_commands.Choice[str]]:
+    """Siūlo tiek ranka įvestus, tiek automatinius Moodle atsiskaitymus redagavimui."""
+    if not interaction.guild_id:
+        return []
+
+    now = datetime.now(LOCAL_TZ)
+    now_ts = int(now.timestamp())
+    lowered = current.strip().lower()
+    choices: list[app_commands.Choice[str]] = []
+
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        async with db.execute(
+            """
+            SELECT id, module_name, assessment_type, title, deadline_ts
+            FROM manual_assessments
+            WHERE guild_id = ? AND deadline_ts > ?
+            ORDER BY deadline_ts ASC
+            """,
+            (interaction.guild_id, now_ts),
+        ) as cursor:
+            manual_rows = await cursor.fetchall()
+
+    for r in manual_rows:
+        dt_str = datetime.fromtimestamp(r["deadline_ts"], tz=LOCAL_TZ).strftime("%Y-%m-%d")
+        label = f"[Rankinis #{r['id']}] {r['module_name']} — {r['title']} ({dt_str})"
+        if not lowered or lowered in label.lower() or lowered == str(r["id"]):
+            choices.append(
+                app_commands.Choice(name=label[:100], value=f"manual:{r['id']}")
+            )
+
+    bot = interaction.client
+    cached_events: list[dict] = []
+    if isinstance(bot, MoodleBot):
+        cached_events = bot._cached_feed_events.get(interaction.guild_id, [])
+
+    seen_uids: set[str] = set()
+    for ev in sorted(cached_events, key=lambda e: e["deadline"]):
+        uid = ev.get("uid", "")
+        if not uid or uid in seen_uids or ev["deadline"] <= now:
+            continue
+        seen_uids.add(uid)
+        dt_str = ev["deadline"].strftime("%Y-%m-%d")
+        mod_prefix = f"{ev['course']} — " if ev.get("course") else ""
+        label = f"[Moodle] {mod_prefix}{ev['summary']} ({dt_str})"
+        if not lowered or lowered in label.lower() or lowered in uid.lower():
+            choices.append(
+                app_commands.Choice(
+                    name=label[:100],
+                    value=_make_ics_choice_value(uid),
+                )
+            )
+
+    return choices[:25]
+
+
+class EditAssessmentModal(discord.ui.Modal, title="Redaguoti atsiskaitymą"):
+    def __init__(
+        self,
+        bot: "MoodleBot",
+        target_kind: str,
+        target_key: str,
+        current_module: str,
+        current_type: str,
+        current_title: str,
+        current_date_str: str,
+        current_description: str,
+    ):
+        super().__init__()
+        self.bot = bot
+        self.target_kind = target_kind  # "manual" arba "ics"
+        self.target_key = target_key    # manual_id arba event_uid
+
+        self.module_input = discord.ui.TextInput(
+            label="Modulis / šaltinis",
+            default=current_module[:100],
+            required=True,
+            max_length=100,
+        )
+        self.add_item(self.module_input)
+
+        if target_kind == "manual":
+            self.type_input = discord.ui.TextInput(
+                label="Atsiskaitymo rūšis",
+                default=current_type[:100],
+                required=True,
+                max_length=100,
+            )
+            self.add_item(self.type_input)
+        else:
+            self.type_input = None
+
+        self.title_input = discord.ui.TextInput(
+            label="Atsiskaitymo pavadinimas",
+            default=current_title[:150],
+            required=True,
+            max_length=150,
+        )
+        self.add_item(self.title_input)
+
+        self.date_input = discord.ui.TextInput(
+            label="Terminas (YYYY-MM-DD arba YYYY-MM-DD HH:MM)",
+            default=current_date_str[:32],
+            required=True,
+            max_length=32,
+        )
+        self.add_item(self.date_input)
+
+        self.desc_input = discord.ui.TextInput(
+            label="Aprašymas (nebūtina)",
+            style=discord.TextStyle.paragraph,
+            default=current_description[:3500] if current_description else None,
+            required=False,
+            max_length=3500,
+        )
+        self.add_item(self.desc_input)
+
+    async def on_submit(self, interaction: discord.Interaction):
+        if not interaction.guild_id:
+            await interaction.response.send_message(
+                "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+            )
+            return
+
+        guild_str = fmt_guild(interaction.guild, interaction.guild_id)
+        new_module = self.module_input.value.strip()[:100]
+        new_title = self.title_input.value.strip()[:150]
+        new_desc = (self.desc_input.value or "").strip()[:3500]
+        new_type = (
+            self.type_input.value.strip()[:100]
+            if self.type_input is not None
+            else ""
+        )
+
+        if not new_module or not new_title or (self.type_input is not None and not new_type):
+            await interaction.response.send_message(
+                "Modulio, rūšies ir pavadinimo laukai negali būti tušti.",
+                ephemeral=True,
+            )
+            return
+
+        deadline_dt = parse_assessment_deadline(self.date_input.value)
+        if deadline_dt is None:
+            await interaction.response.send_message(
+                "Neteisingas datos formatas. Naudokite `YYYY-MM-DD` arba `YYYY-MM-DD HH:MM` (pvz., `2026-12-14` arba `2026-12-14 14:30`).",
+                ephemeral=True,
+            )
+            return
+
+        now = datetime.now(LOCAL_TZ)
+        if deadline_dt <= now:
+            await interaction.response.send_message(
+                "Nurodyta atsiskaitymo data jau yra praėjusi. Įveskite būsimą datą.",
+                ephemeral=True,
+            )
+            return
+
+        deadline_ts = int(deadline_dt.timestamp())
+        now_ts = int(now.timestamp())
+
+        await interaction.response.defer(ephemeral=True)
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            if self.target_kind == "manual":
+                manual_id = int(self.target_key)
+                cursor = await db.execute(
+                    """
+                    UPDATE manual_assessments
+                    SET module_name = ?, assessment_type = ?, title = ?, deadline_ts = ?, description = ?
+                    WHERE id = ? AND guild_id = ?
+                    """,
+                    (
+                        new_module,
+                        new_type,
+                        new_title,
+                        deadline_ts,
+                        new_desc,
+                        manual_id,
+                        interaction.guild_id,
+                    ),
+                )
+                if cursor.rowcount == 0:
+                    await interaction.followup.send(
+                        f"Rankinis atsiskaitymas su ID `{manual_id}` nerastas.",
+                        ephemeral=True,
+                    )
+                    return
+            else:
+                await db.execute(
+                    """
+                    INSERT INTO assessment_overrides
+                    (guild_id, event_uid, module_name, title, deadline_ts, description, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, event_uid) DO UPDATE SET
+                        module_name = excluded.module_name,
+                        title = excluded.title,
+                        deadline_ts = excluded.deadline_ts,
+                        description = excluded.description,
+                        updated_by = excluded.updated_by,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        interaction.guild_id,
+                        self.target_key,
+                        new_module,
+                        new_title,
+                        deadline_ts,
+                        new_desc,
+                        interaction.user.id,
+                        now_ts,
+                    ),
+                )
+
+            await db.execute(
+                """
+                INSERT OR IGNORE INTO known_courses (guild_id, course_name)
+                VALUES (?, ?)
+                """,
+                (interaction.guild_id, new_module),
+            )
+            await db.commit()
+
+        logger.info(
+            "[%s] %s redagavo atsiskaitymą (%s:%s): [%s] %s — terminas %s",
+            guild_str,
+            interaction.user,
+            self.target_kind,
+            self.target_key,
+            new_module,
+            new_title,
+            deadline_dt.strftime("%Y-%m-%d %H:%M"),
+        )
+
+        await self.bot.check_feeds()
+
+        type_line = f"\n• **Rūšis:** {new_type}" if self.target_kind == "manual" else ""
+        desc_preview = (
+            f"\n• **Aprašymas:** {new_desc[:200]}{'...' if len(new_desc) > 200 else ''}"
+            if new_desc
+            else ""
+        )
+        await interaction.followup.send(
+            f"Atsiskaitymas sėkmingai atnaujintas:\n"
+            f"• **Modulis / šaltinis:** {new_module}{type_line}\n"
+            f"• **Pavadinimas:** {new_title}\n"
+            f"• **Terminas:** <t:{deadline_ts}:F> (<t:{deadline_ts}:R>){desc_preview}",
+            ephemeral=True,
+        )
+
+
 class AssessmentGroup(app_commands.Group):
     def __init__(self, bot: "MoodleBot"):
         super().__init__(
             name="assessment",
-            description="Manage manually added assessments (included in the shared board)",
+            description="Manage manually added and edited assessments (included in the shared board)",
             guild_only=True,
         )
         self.bot = bot
@@ -2006,31 +2333,11 @@ class AssessmentGroup(app_commands.Group):
         module="Module/course name (suggested from Moodle feeds or enter manually)",
         type="Assessment type (KTU AIS categories)",
         title="Assessment title (e.g., Lab Work 1)",
-        date="Due date in full YYYY-MM-DD format (e.g., 2026-12-14)",
+        date="Due date in full YYYY-MM-DD or YYYY-MM-DD HH:MM format (e.g., 2026-12-14)",
         description="Detailed assessment description: topics, notes, etc. (optional)",
     )
     @app_commands.autocomplete(module=course_name_autocomplete)
-    @app_commands.choices(
-        type=[
-            app_commands.Choice(name="Lab work (Laboratorinis darbas)", value="Laboratorinis darbas"),
-            app_commands.Choice(name="Colloquium (Kolokviumas)", value="Kolokviumas"),
-            app_commands.Choice(name="Test (Kontrolinis darbas)", value="Kontrolinis darbas"),
-            app_commands.Choice(name="Midterm exam (Tarpinis egzaminas)", value="Tarpinis egzaminas"),
-            app_commands.Choice(
-                name="Final exam (Pagrindinis galutinis atsiskaitymas)",
-                value="Pagrindinis galutinis atsiskaitymas",
-            ),
-            app_commands.Choice(
-                name="Practical / Exercise (Pratybos / Praktinis darbas)",
-                value="Pratybos / Praktinis darbas",
-            ),
-            app_commands.Choice(
-                name="Project / Homework (Projektas / Namų darbas)",
-                value="Projektas / Namų darbas",
-            ),
-            app_commands.Choice(name="Other (Kita)", value="Kita"),
-        ]
-    )
+    @app_commands.choices(type=ASSESSMENT_TYPE_CHOICES)
     async def add_manual_assessment(
         self,
         interaction: discord.Interaction,
@@ -2061,7 +2368,7 @@ class AssessmentGroup(app_commands.Group):
         deadline_dt = parse_assessment_deadline(date)
         if deadline_dt is None:
             await interaction.response.send_message(
-                "Neteisingas datos formatas. Įveskite pilnu formatu `YYYY-MM-DD` (pvz., `2026-12-14`).",
+                "Neteisingas datos formatas. Įveskite pilnu formatu `YYYY-MM-DD` arba `YYYY-MM-DD HH:MM` (pvz., `2026-12-14`).",
                 ephemeral=True,
             )
             return
@@ -2137,8 +2444,325 @@ class AssessmentGroup(app_commands.Group):
         )
 
     @app_commands.command(
+        name="edit",
+        description="Edit a manually added or Moodle (.ics) assessment",
+    )
+    @app_commands.describe(
+        assessment="Select the assessment to edit (manual or Moodle)",
+        module="New module/course name (leave empty to keep or edit in popup form)",
+        type="New assessment type (for manual assessments)",
+        title="New assessment title",
+        date="New deadline in YYYY-MM-DD or YYYY-MM-DD HH:MM format",
+        description="New description text",
+        reset_override="Revert manual edits on an automatic Moodle assessment back to original .ics data",
+    )
+    @app_commands.autocomplete(
+        assessment=assessment_edit_autocomplete,
+        module=course_name_autocomplete,
+    )
+    @app_commands.choices(type=ASSESSMENT_TYPE_CHOICES)
+    async def edit_assessment(
+        self,
+        interaction: discord.Interaction,
+        assessment: str,
+        module: str | None = None,
+        type: str | None = None,
+        title: str | None = None,
+        date: str | None = None,
+        description: str | None = None,
+        reset_override: bool = False,
+    ):
+        if not interaction.guild_id:
+            await interaction.response.send_message(
+                "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+            )
+            return
+
+        guild_str = fmt_guild(interaction.guild, interaction.guild_id)
+        raw_val = assessment.strip()
+
+        target_kind: str | None = None
+        target_key: str | None = None
+
+        if raw_val.startswith("manual:") and raw_val[7:].isdigit():
+            target_kind = "manual"
+            target_key = raw_val[7:]
+        elif raw_val.isdigit():
+            target_kind = "manual"
+            target_key = raw_val
+        elif raw_val.startswith("ics:"):
+            target_kind = "ics"
+            target_key = raw_val[4:]
+        elif raw_val.startswith("ics_sha:"):
+            target_digest = raw_val[8:]
+            for ev in self.bot._cached_feed_events.get(interaction.guild_id, []):
+                uid = ev.get("uid", "")
+                if hashlib.sha256(uid.encode("utf-8")).hexdigest()[:32] == target_digest:
+                    target_kind = "ics"
+                    target_key = uid
+                    break
+
+        if not target_kind or not target_key:
+            await interaction.response.send_message(
+                "Pasirinkite atsiskaitymą iš sąrašo arba įveskite rankinio atsiskaitymo ID iš `/assessment list`.",
+                ephemeral=True,
+            )
+            return
+
+        # Jei pasirinkta atšaukti Moodle įrašo redagavimą
+        if reset_override:
+            if target_kind != "ics":
+                await interaction.response.send_message(
+                    "`reset_override` veikia tik automatiniams Moodle (`.ics`) atsiskaitymams.",
+                    ephemeral=True,
+                )
+                return
+
+            await interaction.response.defer(ephemeral=True)
+            async with aiosqlite.connect(DB_PATH) as db:
+                cursor = await db.execute(
+                    "DELETE FROM assessment_overrides WHERE guild_id = ? AND event_uid = ?",
+                    (interaction.guild_id, target_key),
+                )
+                await db.commit()
+
+            if cursor.rowcount == 0:
+                await interaction.followup.send(
+                    "Šis Moodle atsiskaitymas neturėjo rankinių pakeitimų.",
+                    ephemeral=True,
+                )
+                return
+
+            logger.info(
+                "[%s] %s atšaukė Moodle atsiskaitymo korekcijas (uid=%s)",
+                guild_str,
+                interaction.user,
+                target_key,
+            )
+            await self.bot.check_feeds()
+            await interaction.followup.send(
+                "Moodle atsiskaitymo pakeitimai atšaukti — grąžinti pradiniai `.ics` duomenys.",
+                ephemeral=True,
+            )
+            return
+
+        has_inline_edits = any(
+            v is not None for v in (module, type, title, date, description)
+        )
+
+        # Jei nepaduoti jokie inline parametrai — atidarome pre-filled Modal
+        if not has_inline_edits:
+            if target_kind == "manual":
+                async with aiosqlite.connect(DB_PATH) as db:
+                    db.row_factory = aiosqlite.Row
+                    async with db.execute(
+                        "SELECT * FROM manual_assessments WHERE id = ? AND guild_id = ?",
+                        (int(target_key), interaction.guild_id),
+                    ) as cursor:
+                        row = await cursor.fetchone()
+
+                if not row:
+                    await interaction.response.send_message(
+                        f"Rankinis atsiskaitymas su ID `{target_key}` nerastas.",
+                        ephemeral=True,
+                    )
+                    return
+
+                dl_str = datetime.fromtimestamp(row["deadline_ts"], tz=LOCAL_TZ).strftime(
+                    "%Y-%m-%d %H:%M"
+                )
+                modal = EditAssessmentModal(
+                    bot=self.bot,
+                    target_kind="manual",
+                    target_key=target_key,
+                    current_module=row["module_name"],
+                    current_type=row["assessment_type"],
+                    current_title=row["title"],
+                    current_date_str=dl_str,
+                    current_description=row["description"] or "",
+                )
+                await interaction.response.send_modal(modal)
+                return
+
+            # target_kind == "ics"
+            matched_ev = next(
+                (
+                    ev
+                    for ev in self.bot._cached_feed_events.get(interaction.guild_id, [])
+                    if ev.get("uid") == target_key
+                ),
+                None,
+            )
+            if matched_ev is None:
+                # Jei podėlis dar tuščias, užkrauname šaltinius
+                await self.bot.check_feeds()
+                matched_ev = next(
+                    (
+                        ev
+                        for ev in self.bot._cached_feed_events.get(interaction.guild_id, [])
+                        if ev.get("uid") == target_key
+                    ),
+                    None,
+                )
+
+            if matched_ev is None:
+                await interaction.response.send_message(
+                    "Nepavyko rasti nurodyto Moodle atsiskaitymo. Pasirinkite jį iš sąrašo iš naujo.",
+                    ephemeral=True,
+                )
+                return
+
+            dl_str = matched_ev["deadline"].strftime("%Y-%m-%d %H:%M")
+            modal = EditAssessmentModal(
+                bot=self.bot,
+                target_kind="ics",
+                target_key=target_key,
+                current_module=matched_ev.get("course") or matched_ev.get("feed_name") or "",
+                current_type="",
+                current_title=matched_ev["summary"],
+                current_date_str=dl_str,
+                current_description=matched_ev.get("description") or "",
+            )
+            await interaction.response.send_modal(modal)
+            return
+
+        # Inline parametrų redagavimas
+        new_deadline_ts: int | None = None
+        if date is not None:
+            deadline_dt = parse_assessment_deadline(date)
+            if deadline_dt is None:
+                await interaction.response.send_message(
+                    "Neteisingas datos formatas. Naudokite `YYYY-MM-DD` arba `YYYY-MM-DD HH:MM` (pvz., `2026-12-14`).",
+                    ephemeral=True,
+                )
+                return
+            if deadline_dt <= datetime.now(LOCAL_TZ):
+                await interaction.response.send_message(
+                    "Nurodyta atsiskaitymo data jau yra praėjusi.",
+                    ephemeral=True,
+                )
+                return
+            new_deadline_ts = int(deadline_dt.timestamp())
+
+        clean_module = module.strip()[:100] if module is not None else None
+        clean_title = title.strip()[:150] if title is not None else None
+        clean_desc = description.strip()[:3500] if description is not None else None
+
+        if clean_module == "" or clean_title == "":
+            await interaction.response.send_message(
+                "Modulio ir pavadinimo reikšmės negali būti tuščios.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+
+        async with aiosqlite.connect(DB_PATH) as db:
+            db.row_factory = aiosqlite.Row
+            if target_kind == "manual":
+                async with db.execute(
+                    "SELECT * FROM manual_assessments WHERE id = ? AND guild_id = ?",
+                    (int(target_key), interaction.guild_id),
+                ) as cursor:
+                    row = await cursor.fetchone()
+
+                if not row:
+                    await interaction.followup.send(
+                        f"Rankinis atsiskaitymas su ID `{target_key}` nerastas.",
+                        ephemeral=True,
+                    )
+                    return
+
+                final_module = clean_module if clean_module is not None else row["module_name"]
+                final_type = type if type is not None else row["assessment_type"]
+                final_title = clean_title if clean_title is not None else row["title"]
+                final_dl = new_deadline_ts if new_deadline_ts is not None else row["deadline_ts"]
+                final_desc = clean_desc if clean_desc is not None else (row["description"] or "")
+
+                await db.execute(
+                    """
+                    UPDATE manual_assessments
+                    SET module_name = ?, assessment_type = ?, title = ?, deadline_ts = ?, description = ?
+                    WHERE id = ? AND guild_id = ?
+                    """,
+                    (
+                        final_module,
+                        final_type,
+                        final_title,
+                        final_dl,
+                        final_desc,
+                        int(target_key),
+                        interaction.guild_id,
+                    ),
+                )
+            else:
+                if type is not None:
+                    await interaction.followup.send(
+                        "Automatiniams Moodle (`.ics`) atsiskaitymams `type` laukas netaikomas (įrašykite jį į `title`).",
+                        ephemeral=True,
+                    )
+                    return
+
+                async with db.execute(
+                    "SELECT * FROM assessment_overrides WHERE guild_id = ? AND event_uid = ?",
+                    (interaction.guild_id, target_key),
+                ) as cursor:
+                    ov_row = await cursor.fetchone()
+
+                final_module = clean_module if clean_module is not None else (ov_row["module_name"] if ov_row else None)
+                final_title = clean_title if clean_title is not None else (ov_row["title"] if ov_row else None)
+                final_dl = new_deadline_ts if new_deadline_ts is not None else (ov_row["deadline_ts"] if ov_row else None)
+                final_desc = clean_desc if clean_desc is not None else (ov_row["description"] if ov_row else None)
+
+                await db.execute(
+                    """
+                    INSERT INTO assessment_overrides
+                    (guild_id, event_uid, module_name, title, deadline_ts, description, updated_by, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(guild_id, event_uid) DO UPDATE SET
+                        module_name = excluded.module_name,
+                        title = excluded.title,
+                        deadline_ts = excluded.deadline_ts,
+                        description = excluded.description,
+                        updated_by = excluded.updated_by,
+                        updated_at = excluded.updated_at
+                    """,
+                    (
+                        interaction.guild_id,
+                        target_key,
+                        final_module,
+                        final_title,
+                        final_dl,
+                        final_desc,
+                        interaction.user.id,
+                        now_ts,
+                    ),
+                )
+
+            if clean_module:
+                await db.execute(
+                    "INSERT OR IGNORE INTO known_courses (guild_id, course_name) VALUES (?, ?)",
+                    (interaction.guild_id, clean_module),
+                )
+            await db.commit()
+
+        logger.info(
+            "[%s] %s atnaujino atsiskaitymą (%s:%s) per komandos parametrus",
+            guild_str,
+            interaction.user,
+            target_kind,
+            target_key,
+        )
+        await self.bot.check_feeds()
+        await interaction.followup.send(
+            "Atsiskaitymo duomenys atnaujinti ir pritaikyti bendroje lentoje.",
+            ephemeral=True,
+        )
+
+    @app_commands.command(
         name="list",
-        description="List all active manually added assessments in this server",
+        description="List all active manually added and edited assessments in this server",
     )
     async def list_manual_assessments(self, interaction: discord.Interaction):
         if not interaction.guild_id:
@@ -2160,15 +2784,25 @@ class AssessmentGroup(app_commands.Group):
             ) as cursor:
                 rows = await cursor.fetchall()
 
-        if not rows:
+            async with db.execute(
+                """
+                SELECT * FROM assessment_overrides
+                WHERE guild_id = ?
+                ORDER BY updated_at DESC
+                """,
+                (interaction.guild_id,),
+            ) as cursor:
+                ov_rows = await cursor.fetchall()
+
+        if not rows and not ov_rows:
             await interaction.response.send_message(
-                "Šiame serveryje nėra aktyvių ranka įvestų atsiskaitymų. Naudokite `/assessment add`.",
+                "Šiame serveryje nėra aktyvių ranka įvestų ar redaguotų atsiskaitymų. Naudokite `/assessment add` arba `/assessment edit`.",
                 ephemeral=True,
             )
             return
 
         lines = []
-        for row in rows[:20]:
+        for row in rows[:15]:
             desc_note = (
                 f"\n  Aprašymas: *{row['description'][:100]}{'...' if len(row['description']) > 100 else ''}*"
                 if row["description"]
@@ -2179,8 +2813,25 @@ class AssessmentGroup(app_commands.Group):
                 f"  Terminas: <t:{row['deadline_ts']}:F> (<t:{row['deadline_ts']}:R>) • Pridėjo <@{row['created_by']}>{desc_note}"
             )
 
+        if ov_rows:
+            if lines:
+                lines.append("—\n**Redaguoti automatiniai (Moodle) atsiskaitymai:**")
+            else:
+                lines.append("**Redaguoti automatiniai (Moodle) atsiskaitymai:**")
+            for ov in ov_rows[:10]:
+                ov_title = ov["title"] or f"UID `{ov['event_uid']}`"
+                ov_mod = f"[{ov['module_name']}] " if ov["module_name"] else ""
+                ov_dl = (
+                    f" • Naujas terminas: <t:{ov['deadline_ts']}:F>"
+                    if ov["deadline_ts"]
+                    else ""
+                )
+                lines.append(
+                    f"• **{ov_mod}{ov_title}**{ov_dl} • Redagavo <@{ov['updated_by']}>"
+                )
+
         embed = discord.Embed(
-            title="Ranka įvesti atsiskaitymai",
+            title="Ranka įvesti ir redaguoti atsiskaitymai",
             description="\n\n".join(lines)[:4000],
             color=discord.Color.blurple(),
         )
@@ -3205,6 +3856,7 @@ class MoodleBot(commands.Bot):
         intents.guilds = True
         intents.voice_states = True
         super().__init__(command_prefix=commands.when_mentioned, intents=intents)
+        self._cached_feed_events: dict[int, list[dict]] = {}
 
     async def init_db(self):
         db_dir = os.path.dirname(DB_PATH)
@@ -3280,6 +3932,21 @@ class MoodleBot(commands.Bot):
                     description TEXT,
                     created_by INTEGER NOT NULL,
                     created_at INTEGER NOT NULL
+                )
+                """
+            )
+            await db.execute(
+                """
+                CREATE TABLE IF NOT EXISTS assessment_overrides (
+                    guild_id INTEGER NOT NULL,
+                    event_uid TEXT NOT NULL,
+                    module_name TEXT,
+                    title TEXT,
+                    deadline_ts INTEGER,
+                    description TEXT,
+                    updated_by INTEGER NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (guild_id, event_uid)
                 )
                 """
             )
@@ -3528,6 +4195,7 @@ class MoodleBot(commands.Bot):
                             channel_feeds.setdefault(key, [])
 
         guild_manual_cache: dict[int, list[dict]] = {}
+        new_feed_cache: dict[int, list[dict]] = {}
 
         for (guild_id, channel_id), f_list in channel_feeds.items():
             guild = self.get_guild(guild_id)
@@ -3548,14 +4216,15 @@ class MoodleBot(commands.Bot):
                 for d in parse_days_list(feed["alert_days"]):
                     thresholds.add(d)
                 try:
-                    events = await fetch_and_parse_ics(feed["url"])
-                    await save_known_courses(guild_id, events)
+                    raw_events = await fetch_and_parse_ics(feed["url"])
+                    await save_known_courses(guild_id, raw_events)
+                    events = await apply_assessment_overrides(guild_id, raw_events)
                     for ev in events:
+                        ev["feed_name"] = feed["name"]
+                        new_feed_cache.setdefault(guild_id, []).append(dict(ev))
                         if ev["deadline"] > now and ev["uid"] not in seen_uids:
                             seen_uids.add(ev["uid"])
-                            ev_copy = dict(ev)
-                            ev_copy["feed_name"] = feed["name"]
-                            all_events.append(ev_copy)
+                            all_events.append(dict(ev))
                 except Exception as exc:
                     logger.warning(
                         "[%s] Klaida atnaujinant Moodle feed ID=%s (%s): %s",
@@ -3598,23 +4267,33 @@ class MoodleBot(commands.Bot):
                 hash_parts = []
                 for idx, ev in enumerate(top3, start=1):
                     dl_ts = int(ev["deadline"].timestamp())
-                    course_prefix = f"[{ev['course']}] " if ev.get("course") else ""
-                    field_name = f"{idx}. {course_prefix}{ev['summary']}"[:256]
+                    source_label = (
+                        ev.get("course") or ev.get("feed_name") or "Nenurodyta"
+                    )[:256]
+                    item_title = f"{idx}. {ev['summary']}"[:256]
 
-                    val_lines = [f"Terminas: <t:{dl_ts}:F> (<t:{dl_ts}:R>)"]
-                    if ev.get("description"):
-                        desc_short = ev["description"][:250]
-                        if len(ev["description"]) > 250:
-                            desc_short += "..."
-                        val_lines.append(f"Aprašymas: *{desc_short}*")
+                    desc_short = (ev.get("description") or "").strip()
+                    if len(desc_short) > 300:
+                        desc_short = desc_short[:297] + "..."
+                    item_desc = desc_short if desc_short else "\u200b"
 
                     embed.add_field(
-                        name=field_name,
-                        value="\n".join(val_lines)[:1024],
+                        name=item_title,
+                        value=item_desc,
                         inline=False,
                     )
+                    embed.add_field(
+                        name="Modulis / šaltinis",
+                        value=source_label,
+                        inline=True,
+                    )
+                    embed.add_field(
+                        name="Terminas",
+                        value=f"<t:{dl_ts}:F> (<t:{dl_ts}:R>)",
+                        inline=True,
+                    )
                     hash_parts.append(
-                        f"{ev['uid']}|{dl_ts}|{field_name}|{ev.get('description', '')}"
+                        f"{ev['uid']}|{dl_ts}|{item_title}|{source_label}|{item_desc}"
                     )
                 hash_basis = "||".join(hash_parts)
 
@@ -3679,6 +4358,9 @@ class MoodleBot(commands.Bot):
                     (target_msg.id, guild_id, channel_id),
                 )
                 await db.commit()
+
+        for g_id, evs in new_feed_cache.items():
+            self._cached_feed_events[g_id] = evs
 
     async def check_personal_schedules(self):
         """Tikrina asmeninius KTU tvarkaraščius: siunčia dienos santraukas ir egzaminų priminimus."""
