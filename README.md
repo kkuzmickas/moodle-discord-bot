@@ -1,53 +1,70 @@
-# Moodle Notifications & Temporary Channels Discord Bot
+# Moodle Notifications, Personal KTU Timetable & Temporary Channels Discord Bot
 
-A **Discord bot** built with `discord.py` that automates Moodle assignment deadline reminders and provides on-demand temporary text and voice workspaces. It periodically fetches Moodle `.ics` calendar feeds, sends deadline alerts, displays a live countdown to the next deadline in its Rich Status, and automatically cleans up inactive temporary channels.
+A **Discord bot** built with `discord.py` that automates Moodle assignment deadline boards, delivers encrypted personal KTU AIS timetable and final exam reminders via Direct Messages, and manages on-demand temporary text and voice workspaces with automatic inactivity cleanup.
 
 ## Key Features
 
-* **Moodle `.ics` Calendar Monitoring:**
-  * Supports multiple Moodle calendar feeds per Discord server (for individual courses or a full schedule).
-  * Sends color-coded embed reminders at customizable intervals before each deadline (default: `7, 3, 1` days).
-  * Automatically masks sensitive `authtoken` query parameters when listing feeds.
-* **Live Countdown Rich Status:**
-  * Updates the bot's custom status in the member list every minute with the remaining time until the nearest upcoming assignment (e.g., `⏰ po 2 d. 4 val. • 1 kontrolinis darbas`).
-* **Temporary Text & Voice Channels (`/prideti` & `/pratesti`):**
-  * Creates a paired text and voice channel inside a configured server category.
-  * Provides course name **autocomplete** populated directly from your Moodle `.ics` feeds.
-  * Supports custom inactivity timeouts up to **14 days** (`30m`, `2h`, `3d`, `14d`, or minutes `1`–`20160`) both at creation and via `/pratesti`.
-  * **Dual-Activity Inactivity Tracking:** Channels are deleted only after the timeout expires with **no human participants** in the voice channel **and** **no new messages** in the text channel. Includes an instant **"Uždaryti kanalus dabar"** (*Close channels now*) button.
-* **Role-Based Configuration (`/config`):**
-  * Administrators can assign a specific Discord role allowed to manage `/config` settings.
+* **Shared Moodle `.ics` Deadline Board (`/moodle`):**
+  * Supports multiple Moodle calendar feeds per Discord server and merges all feeds assigned to the same channel into **1 single pinned board** showing the **3 nearest upcoming deadlines**.
+  * Color-codes the board based on configurable urgency thresholds (default: `7, 3, 1` days) and automatically refreshes when a deadline passes.
+  * Provides interactive **`Aprašymas`** (*Description*) buttons for tasks that include descriptions, opening the full details privately without cluttering the channel.
+  * Automatically cleans up Discord's `"pinned a message"` system notice and masks sensitive `authtoken` query parameters.
+* **Personal KTU AIS Timetable & Exam DM Reminders (`/schedule`):**
+  * **Encrypted Student Code Storage:** Links via student code (e.g., `F9691`) or full `tv_rprt2.ical1?p=...` URL and encrypts the code at rest using a keyed stream cipher with HMAC-SHA256 authentication.
+  * **Daily Lecture Summaries (`/schedule daily`):** Sends today's or tomorrow's classes at a chosen `HH:MM` time, including building/room formatting (e.g., `XI r. - 102 aud.`), lecturer info, free-gap indicators, and an option to skip days without classes.
+  * **Final Exam Alerts (`/schedule exams`):** Tracks `Pagrindinis galutinis atsiskaitymas` events with multi-day reminders (`14, 7, 3, 1` days before), an exam-day hours-before alert, and instant notifications if the exam room or date/time changes.
+  * **1 Persistent Message Principle:** Daily schedule cards and exam alerts are sent as standard non-dismissible DMs in two dedicated slots (1 for schedule, 1 for exams); the previous message in that category is automatically deleted before sending a new one.
+* **Temporary Text & Voice Channels (`/add`, `/add_members`, `/extend`):**
+  * Creates a paired text and voice channel inside a configured server category, with course name **autocomplete** populated from your Moodle `.ics` feeds.
+  * **Public or Private Access:** Optionally restrict access at creation (`members` parameter) or later via `/add_members` or the channel's interactive user/role dropdown menu.
+  * **Dual-Activity Inactivity Tracking:** Channels are deleted only after the timeout expires (up to **14 days**: `30m`–`14d` or `1`–`20160` min) with **no human participants** in the voice channel **and** **no new messages** in the text channel. Includes an instant **"Uždaryti kanalus dabar"** (*Close channels now*) button.
+* **Server Configuration & Diagnostics (`/config`):**
+  * Configure custom bot status (`/config status`), default category and timeout, role-gated `/config` permissions (`/config role`), and view/download redacted bot logs directly in Discord (`/config logs`).
 
 ---
 
 ## Slash Commands
 
-### Moodle Feed Management (`/moodle`)
+### Moodle Feed Management (`/moodle` — Server Only)
 
 | Command | Parameters | Description |
 | :--- | :--- | :--- |
-| `/moodle prideti` | `kanalas`, `dienos` *(default: `7, 3, 1`)* | Opens a modal to register a new Moodle `.ics` export URL and optional feed name. |
-| `/moodle sarasas` | — | Lists all configured Moodle feeds, target channels, reminder intervals, and IDs. |
-| `/moodle istrinti` | `id` | Deletes a Moodle feed and its cached events by ID. |
-| `/moodle artimiausi` | `dienos` *(default: `14`)* | Displays all upcoming deadlines within the specified number of days. |
+| `/moodle add` | `channel`, `days` *(default: `7, 3, 1`)* | Opens a modal to register a new Moodle `.ics` export URL and optional feed name. |
+| `/moodle list` | — | Lists all configured Moodle feeds, target channels, thresholds, pinned board link, and IDs. |
+| `/moodle remove` | `id` | Deletes a Moodle feed by ID and updates or unpins the channel's shared board. |
+| `/moodle upcoming` | `days` *(default: `14`)* | Displays up to 15 upcoming deadlines across all server feeds within the given period. |
 
-### Temporary Channels
+### Personal KTU Timetable (`/schedule` — Server or DM)
 
 | Command | Parameters | Description |
 | :--- | :--- | :--- |
-| `/prideti` | `pavadinimas`, `laikas` *(optional)* | Creates a temporary text and voice channel pair. `laikas` accepts `30m`, `2h`, `3d`, `14d`, or minutes (`1`–`20160`). |
-| `/pratesti` | `laikas`, `kanalas` *(optional)* | Updates a temporary channel's inactivity timeout (up to `14d`) and resets its inactivity timer. |
+| `/schedule link` | — | Opens a modal to link or update your KTU student code or `.ics` URL (encrypted at rest). |
+| `/schedule daily` | `enabled`, `time` *(default: `07:30`)*, `day` *(`today`/`tomorrow`)*, `skip_empty` *(default: `True`)* | Configures automated daily DM lecture summaries. |
+| `/schedule exams` | `enabled` *(default: `True`)*, `days_before` *(default: `14, 7, 3, 1`)*, `hours_before` *(0–48, default: `2`)*, `track_changes` *(default: `True`)* | Configures DM alerts and room/time change tracking for `Pagrindinis galutinis atsiskaitymas`. |
+| `/schedule view` | `day` *(`today` / `tomorrow` / `exams`)* | Sends your current schedule or final exams list to DMs, replacing the previous card in that category. |
+| `/schedule status` | — | Displays your current personal timetable and reminder configuration. |
+| `/schedule unlink` | — | Permanently deletes your encrypted student code, preferences, snapshots, and last persistent DM cards. |
 
-### Server Configuration (`/config`)
+### Temporary Channels (Server Only)
+
+| Command | Parameters | Description |
+| :--- | :--- | :--- |
+| `/add` | `name`, `duration` *(optional)*, `members` *(optional)* | Creates a temporary text and voice channel pair. Accepts durations like `30m`, `2h`, `3d`, `14d` (`1`–`20160` min) and optional `@user`/`@role` restrictions. |
+| `/add_members` | `members`, `channel` *(optional)* | Grants additional members or roles access to a temporary channel pair and makes it private. |
+| `/extend` | `duration`, `channel` *(optional)* | Updates a temporary channel's inactivity timeout (up to `14d`) and resets its inactivity timer. |
+
+### Server Configuration (`/config` — Server Only)
 
 > Restricted to users with **Manage Server** / **Administrator** permissions or the configured management role.
 
 | Command | Parameters | Description |
 | :--- | :--- | :--- |
-| `/config kategorija` | `kategorija` *(optional)* | Sets the category where new temporary channels are placed. |
-| `/config laikas` | `minutes` (`1`–`20160`) | Sets the default server-wide inactivity timeout in minutes (up to 14 days). |
-| `/config role` | `role` *(optional)* | Grants `/config` access to a specific role (administrators only). |
-| `/config perziura` | — | Shows current server settings and the number of active temporary workspaces. |
+| `/config status` | `status` *(optional)* | Sets or clears the bot's custom Discord status text (max 128 characters). |
+| `/config role` | `role` *(optional)* | Grants `/config` access to a specific role (administrators / Manage Server only). |
+| `/config category` | `category` *(optional)* | Sets the category where new temporary channels are placed. |
+| `/config timeout` | `minutes` (`1`–`20160`) | Sets the default server-wide inactivity timeout in minutes (up to 14 days). |
+| `/config view` | — | Shows current server settings and the number of active temporary workspaces. |
+| `/config logs` | `lines` *(5–100, default: `25`)*, `level` *(default: `DEBUG`)*, `as_file` *(default: `False`)* | Displays recent redacted diagnostic logs in an embed or exports them as a `.txt` file. |
 
 ---
 
@@ -59,7 +76,10 @@ A **Discord bot** built with `discord.py` that automates Moodle assignment deadl
    * `View Channels`
    * `Send Messages`
    * `Embed Links`
+   * `Read Message History`
+   * `Manage Messages` *(required to pin the shared Moodle board and remove system pin notifications)*
    * `Manage Channels` *(required to create and delete temporary channels)*
+   * `Manage Roles` *(Manage Permissions — required to restrict access on private temporary channels)*
 
 ---
 
@@ -68,9 +88,12 @@ A **Discord bot** built with `discord.py` that automates Moodle assignment deadl
 | Variable | Required | Default | Description |
 | :--- | :---: | :--- | :--- |
 | `DISCORD_TOKEN` | Yes | — | Discord bot authentication token. |
+| `TIMETABLE_SECRET_KEY` | No* | *(falls back to `DISCORD_TOKEN`)* | Dedicated secret key used to derive HMAC-SHA256 encryption keys for KTU student codes. *Strongly recommended in production.* |
 | `DB_PATH` | No | `/app/data/moodle_bot.db` | Path to the SQLite database file. |
+| `LOG_FILE_PATH` | No | `<DB_PATH_dir>/bot.log` | Path to the rotating log file (2 MB max, 3 backups). |
+| `LOG_LEVEL` | No | `INFO` | Console logging verbosity (`DEBUG`, `INFO`, `WARNING`, `ERROR`). |
 | `CHECK_INTERVAL_MINUTES` | No | `30` | How often (in minutes) Moodle `.ics` feeds are polled. |
-| `TZ` | No | `Europe/Vilnius` | Timezone used for parsing and displaying event deadlines. |
+| `TZ` | No | `Europe/Vilnius` | Timezone used for parsing and displaying schedules and deadlines. |
 
 ---
 
@@ -88,51 +111,10 @@ services:
     restart: unless-stopped
     environment:
       DISCORD_TOKEN: "your_discord_bot_token"
+      TIMETABLE_SECRET_KEY: "your_random_long_secret_key"
       DB_PATH: "/app/data/moodle_bot.db"
+      LOG_LEVEL: "INFO"
       CHECK_INTERVAL_MINUTES: "30"
       TZ: "Europe/Vilnius"
     volumes:
       - ./data:/app/data
-```
-
-2. Build and start the container:
-
-```bash
-docker compose up -d --build
-```
-
-*(Compatible with **Portainer** Git stacks using **Pull and redeploy**.)*
-
-### Option 2: Running Locally (Python 3.11+)
-
-1. Clone the repository and install dependencies:
-
-```bash
-git clone https://github.com/<username>/<repository>.git
-cd <repository>
-python -m venv .venv
-source .venv/bin/activate  # On Windows: .venv\Scripts\activate
-pip install discord.py aiohttp aiosqlite icalendar python-dotenv
-```
-
-2. Create a `.env` file in the root directory:
-
-```env
-DISCORD_TOKEN=your_discord_bot_token
-DB_PATH=./data/moodle_bot.db
-CHECK_INTERVAL_MINUTES=30
-TZ=Europe/Vilnius
-```
-
-3. Start the bot:
-
-```bash
-python bot.py
-```
-
----
-
-## Architecture & Persistence
-
-* **SQLite Storage (`aiosqlite`):** Feeds, sent notification records, cached upcoming events, guild configurations, and active temporary channel pairs are stored locally in SQLite. Database schema migrations run automatically on startup.
-* **Restart Safety:** Upon restarting, the bot reconciles all tracked temporary voice channels with currently connected members so active channels are never deleted prematurely.
