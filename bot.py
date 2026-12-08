@@ -93,7 +93,6 @@ def setup_file_logging():
         if log_dir:
             os.makedirs(log_dir, exist_ok=True)
 
-        # Jei failas jau egzistuoja po perkrovimo, užpildome pradinius įrašus į atminties buferį
         if os.path.exists(LOG_FILE_PATH) and not memory_log_handler.records:
             with open(LOG_FILE_PATH, "r", encoding="utf-8", errors="replace") as f:
                 tail_lines = deque(f, maxlen=300)
@@ -700,8 +699,9 @@ class AddFeedModal(discord.ui.Modal, title="Pridėti Moodle kalendorių"):
         await interaction.followup.send(
             f"Šaltinis **{name}** (ID: `{feed_id}`) sėkmingai pridėtas.\n"
             f"• **Kanalas:** <#{self.channel_id}>\n"
-            f"• **Pranešimai likus:** {', '.join(f'{d} d.' for d in self.days)}\n"
-            f"• **Rasta būsimų įvykių:** {upcoming_count}",
+            f"• **Priminimų ribos:** {', '.join(f'{d} d.' for d in self.days)}\n"
+            f"• **Rasta būsimų įvykių:** {upcoming_count}\n"
+            f"• Pripinninta žinutė kanale bus automatiškai atnaujinama artimiausiu įvykiu.",
             ephemeral=True,
         )
 
@@ -718,8 +718,8 @@ class MoodleGroup(app_commands.Group):
         description="Atidaro formą naujai Moodle .ics nuorodai pridėti",
     )
     @app_commands.describe(
-        channel="Kanalas, į kurį bus siunčiami priminimai",
-        days="Dienų skaičius iki termino, atskirtas kableliais (pvz.: 7, 3, 1)",
+        channel="Kanalas, kuriame bus pripinninta ir atnaujinama priminimo žinutė",
+        days="Dienų ribos iki termino spalvai/priminimui pažymėti (pvz.: 7, 3, 1)",
     )
     async def add_feed(
         self,
@@ -773,9 +773,14 @@ class MoodleGroup(app_commands.Group):
         lines = []
         for row in rows:
             days_formatted = ", ".join(f"{d} d." for d in row["alert_days"].split(","))
+            pin_info = (
+                f" | Pripinninta: https://discord.com/channels/{row['guild_id']}/{row['channel_id']}/{row['pinned_message_id']}"
+                if row["pinned_message_id"]
+                else ""
+            )
             lines.append(
                 f"**ID `{row['id']}` — {row['name']}**\n"
-                f"Kanalas: <#{row['channel_id']}> | Priminimai: `{days_formatted}`\n"
+                f"Kanalas: <#{row['channel_id']}> | Ribos: `{days_formatted}`{pin_info}\n"
                 f"URL: `{mask_url(row['url'])}`"
             )
 
@@ -794,33 +799,50 @@ class MoodleGroup(app_commands.Group):
     async def remove_feed(self, interaction: discord.Interaction, id: int):
         guild_str = fmt_guild(interaction.guild, interaction.guild_id)
         async with aiosqlite.connect(DB_PATH) as db:
-            cursor = await db.execute(
+            db.row_factory = aiosqlite.Row
+            async with db.execute(
+                "SELECT channel_id, pinned_message_id FROM feeds WHERE id = ? AND guild_id = ?",
+                (id, interaction.guild_id),
+            ) as cursor:
+                feed_row = await cursor.fetchone()
+
+            if not feed_row:
+                logger.warning(
+                    "[%s] %s bandė pašalinti neegzistuojantį Moodle šaltinį ID=%s",
+                    guild_str,
+                    interaction.user,
+                    id,
+                )
+                await interaction.response.send_message(
+                    f"Šaltinis su ID `{id}` nerastas.", ephemeral=True
+                )
+                return
+
+            await db.execute(
                 "DELETE FROM feeds WHERE id = ? AND guild_id = ?",
                 (id, interaction.guild_id),
             )
             await db.execute("DELETE FROM sent_notifications WHERE feed_id = ?", (id,))
             await db.commit()
 
-        if cursor.rowcount == 0:
-            logger.warning(
-                "[%s] %s bandė pašalinti neegzistuojantį Moodle šaltinį ID=%s",
-                guild_str,
-                interaction.user,
-                id,
-            )
-            await interaction.response.send_message(
-                f"Šaltinis su ID `{id}` nerastas.", ephemeral=True
-            )
-        else:
-            logger.info(
-                "[%s] %s pašalino Moodle šaltinį ID=%s",
-                guild_str,
-                interaction.user,
-                id,
-            )
-            await interaction.response.send_message(
-                f"Šaltinis su ID `{id}` pašalintas.", ephemeral=True
-            )
+        if feed_row["pinned_message_id"] and interaction.guild:
+            ch = interaction.guild.get_channel(feed_row["channel_id"])
+            if isinstance(ch, discord.TextChannel):
+                try:
+                    msg = await ch.fetch_message(feed_row["pinned_message_id"])
+                    await msg.unpin(reason=f"Pašalintas Moodle šaltinis ID={id}")
+                except Exception:
+                    pass
+
+        logger.info(
+            "[%s] %s pašalino Moodle šaltinį ID=%s",
+            guild_str,
+            interaction.user,
+            id,
+        )
+        await interaction.response.send_message(
+            f"Šaltinis su ID `{id}` pašalintas.", ephemeral=True
+        )
 
     @app_commands.command(
         name="upcoming",
@@ -1941,10 +1963,23 @@ class MoodleBot(commands.Bot):
                     channel_id INTEGER NOT NULL,
                     name TEXT NOT NULL,
                     url TEXT NOT NULL,
-                    alert_days TEXT NOT NULL
+                    alert_days TEXT NOT NULL,
+                    pinned_message_id INTEGER,
+                    current_event_uid TEXT,
+                    current_deadline_ts INTEGER
                 )
                 """
             )
+            for col_def in (
+                "pinned_message_id INTEGER",
+                "current_event_uid TEXT",
+                "current_deadline_ts INTEGER",
+            ):
+                try:
+                    await db.execute(f"ALTER TABLE feeds ADD COLUMN {col_def}")
+                except aiosqlite.OperationalError:
+                    pass
+
             await db.execute(
                 """
                 CREATE TABLE IF NOT EXISTS sent_notifications (
@@ -2029,6 +2064,7 @@ class MoodleBot(commands.Bot):
         self.tree.on_error = self.on_app_command_error
         await self.reconcile_temp_channels_on_startup()
         await self.restore_custom_status()
+        await self.check_feeds()
 
     async def apply_custom_status(self, status_text: str | None):
         """Nustato arba išvalo boto būsenos tekstą."""
@@ -2485,8 +2521,10 @@ class MoodleBot(commands.Bot):
 
     @tasks.loop(minutes=1)
     async def cleanup_temp_channels(self):
-        """Kas minutę tikrina, kurių laikinų kanalų neaktyvumo laikas baigėsi."""
+        """Kas minutę tikrina laikinus kanalus bei ar pripinnintas Moodle įvykis jau nepasibaigė."""
         now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+        should_refresh_feeds = False
+
         async with aiosqlite.connect(DB_PATH) as db:
             db.row_factory = aiosqlite.Row
             async with db.execute(
@@ -2577,6 +2615,21 @@ class MoodleBot(commands.Bot):
                         reason=f"Laikinas kanalas neaktyvus ilgiau nei {row['timeout_min']} min.",
                     )
 
+            async with db.execute(
+                """
+                SELECT 1 FROM feeds
+                WHERE current_deadline_ts IS NOT NULL AND current_deadline_ts <= ?
+                LIMIT 1
+                """,
+                (now_ts,),
+            ) as cursor:
+                if await cursor.fetchone() is not None:
+                    should_refresh_feeds = True
+
+        if should_refresh_feeds:
+            logger.info("Rastas pasibaigęs pripinninto Moodle įvykio terminas — atnaujinama į artimiausią")
+            asyncio.create_task(self.check_feeds())
+
     @cleanup_temp_channels.before_loop
     async def before_cleanup_temp_channels(self):
         await self.wait_until_ready()
@@ -2589,6 +2642,138 @@ class MoodleBot(commands.Bot):
     async def before_periodic_check(self):
         await self.wait_until_ready()
 
+    def build_deadline_embed(
+        self,
+        feed_name: str,
+        ev: dict | None,
+        thresholds: list[int],
+        now: datetime,
+    ) -> discord.Embed:
+        """Sukuria pripinninamos žinutės Embed su artimiausiu atsiskaitymu."""
+        if ev is None:
+            embed = discord.Embed(
+                title="Artėjantys atsiskaitymai: nėra",
+                description="Šiuo metu kalendoriuje nėra artėjančių atsiskaitymų.",
+                color=discord.Color.green(),
+                timestamp=now,
+            )
+            embed.add_field(name="Šaltinis", value=feed_name, inline=True)
+            embed.set_footer(text="Laukiama naujų įvykių • Atnaujinta")
+            return embed
+
+        seconds_left = max(1.0, (ev["deadline"] - now).total_seconds())
+        days_left_ceil = math.ceil(seconds_left / 86400)
+        deadline_ts = int(ev["deadline"].timestamp())
+
+        triggered = [t for t in thresholds if days_left_ceil <= t]
+        if triggered:
+            active_threshold = min(triggered)
+            color = discord.Color.red() if active_threshold <= 1 else discord.Color.orange()
+            footer_text = f"Priminimo riba: {active_threshold} d. (liko ~{days_left_ceil} d.) • Atnaujinta"
+        else:
+            color = discord.Color.blue()
+            thresholds_str = ", ".join(f"{t} d." for t in thresholds) if thresholds else "-"
+            footer_text = f"Liko ~{days_left_ceil} d. (ribos: {thresholds_str}) • Atnaujinta"
+
+        embed = discord.Embed(
+            title=f"Artėjantis atsiskaitymas: {ev['summary']}",
+            color=color,
+            timestamp=now,
+        )
+        if ev["course"]:
+            embed.add_field(name="Modulis", value=ev["course"], inline=True)
+        embed.add_field(name="Šaltinis", value=feed_name, inline=True)
+        embed.add_field(
+            name="Terminas",
+            value=f"<t:{deadline_ts}:F> (<t:{deadline_ts}:R>)",
+            inline=False,
+        )
+
+        if ev["description"]:
+            clean_desc = ev["description"][:400]
+            if len(ev["description"]) > 400:
+                clean_desc += "..."
+            embed.add_field(name="Aprašymas", value=clean_desc, inline=False)
+
+        embed.set_footer(text=footer_text)
+        return embed
+
+    async def _pin_message_safely(
+        self,
+        channel: discord.abc.Messageable,
+        message: discord.Message,
+        guild_str: str,
+        feed_id: int,
+    ):
+        """Pripinnina žinutę ir išvalo automatinį Discord 'pinned a message' pranešimą."""
+        if message.pinned:
+            return
+        try:
+            await message.pin(reason=f"Moodle priminimo žinutė (šaltinis ID={feed_id})")
+            logger.info(
+                "[%s] Pripinninta Moodle žinutė (msg=%s, kanalas=%s, feed=%s)",
+                guild_str,
+                message.id,
+                getattr(channel, "id", "?"),
+                feed_id,
+            )
+            if self.user is not None:
+                async for sys_msg in channel.history(limit=3):
+                    if (
+                        sys_msg.type == discord.MessageType.pins_add
+                        and sys_msg.author.id == self.user.id
+                    ):
+                        try:
+                            await sys_msg.delete()
+                        except Exception:
+                            pass
+                        break
+        except discord.Forbidden:
+            logger.warning(
+                "[%s] Trūksta teisės Manage Messages pripinninti žinutę (msg=%s, kanalas=%s)",
+                guild_str,
+                message.id,
+                getattr(channel, "id", "?"),
+            )
+        except Exception as exc:
+            logger.warning(
+                "[%s] Nepavyko pripinninti žinutės %s: %s",
+                guild_str,
+                message.id,
+                exc,
+            )
+
+    async def _adopt_existing_feed_message(
+        self,
+        channel: discord.abc.Messageable,
+        used_msg_ids: set[int],
+    ) -> discord.Message | None:
+        """Suranda kanale jau esančią boto priminimo žinutę (pripinnintą arba paskutinę istorijoje)."""
+        if self.user is None:
+            return None
+
+        def _is_moodle_status_msg(msg: discord.Message) -> bool:
+            if msg.author.id != self.user.id or msg.id in used_msg_ids or not msg.embeds:
+                return False
+            title = msg.embeds[0].title or ""
+            return title.startswith(("Artėjantis atsiskaitymas:", "Artėjantys atsiskaitymai:"))
+
+        try:
+            for msg in await channel.pins():
+                if _is_moodle_status_msg(msg):
+                    return msg
+        except Exception:
+            pass
+
+        try:
+            async for msg in channel.history(limit=15):
+                if _is_moodle_status_msg(msg):
+                    return msg
+        except Exception:
+            pass
+
+        return None
+
     async def check_feeds(self):
         if self._check_lock.locked():
             logger.debug("Moodle šaltinių tikrinimas jau vyksta — praleidžiama")
@@ -2597,7 +2782,7 @@ class MoodleBot(commands.Bot):
         async with self._check_lock:
             async with aiosqlite.connect(DB_PATH) as db:
                 db.row_factory = aiosqlite.Row
-                async with db.execute("SELECT * FROM feeds") as cursor:
+                async with db.execute("SELECT * FROM feeds ORDER BY id") as cursor:
                     feeds = await cursor.fetchall()
 
                 if not feeds:
@@ -2606,7 +2791,11 @@ class MoodleBot(commands.Bot):
 
                 logger.info("Pradedamas Moodle šaltinių tikrinimas (iš viso: %d)", len(feeds))
                 now = datetime.now(LOCAL_TZ)
-                sent_total = 0
+                used_msg_ids: set[int] = {
+                    row["pinned_message_id"]
+                    for row in feeds
+                    if row["pinned_message_id"] is not None
+                }
 
                 for feed in feeds:
                     guild = self.get_guild(feed["guild_id"])
@@ -2630,8 +2819,6 @@ class MoodleBot(commands.Bot):
                         [int(x) for x in feed["alert_days"].split(",") if x.isdigit()],
                         reverse=True,
                     )
-                    if not thresholds:
-                        continue
 
                     try:
                         events = await fetch_and_parse_ics(feed["url"])
@@ -2647,114 +2834,117 @@ class MoodleBot(commands.Bot):
                         )
                         continue
 
-                    upcoming_in_feed = 0
-                    for ev in events:
-                        seconds_left = (ev["deadline"] - now).total_seconds()
-                        if seconds_left <= 0:
-                            continue
+                    upcoming_events = [
+                        ev for ev in events if (ev["deadline"] - now).total_seconds() > 0
+                    ]
+                    next_ev = upcoming_events[0] if upcoming_events else None
+                    embed = self.build_deadline_embed(feed["name"], next_ev, thresholds, now)
 
-                        upcoming_in_feed += 1
-                        days_left_ceil = math.ceil(seconds_left / 86400)
-                        deadline_ts = int(ev["deadline"].timestamp())
-
-                        triggered = [t for t in thresholds if days_left_ceil <= t]
-                        if not triggered:
-                            continue
-
-                        active_threshold = min(triggered)
-
-                        async with db.execute(
-                            """
-                            SELECT 1 FROM sent_notifications
-                            WHERE feed_id = ? AND event_uid = ? AND threshold_days = ? AND deadline_ts = ?
-                            """,
-                            (feed["id"], ev["uid"], active_threshold, deadline_ts),
-                        ) as c:
-                            already_sent = await c.fetchone()
-
-                        if not already_sent:
-                            try:
-                                await self.send_deadline_embed(
-                                    channel, feed["name"], ev, active_threshold, days_left_ceil
-                                )
-                                sent_total += 1
-                                logger.info(
-                                    "[%s] Išsiųstas Moodle priminimas: '%s' (modulis='%s', liko ~%d d., riba=%d d., kanalas=%s)",
-                                    guild_str,
-                                    ev["summary"],
-                                    ev["course"] or "-",
-                                    days_left_ceil,
-                                    active_threshold,
-                                    feed["channel_id"],
-                                )
-                            except Exception as exc:
-                                logger.error(
-                                    "[%s] Nepavyko išsiųsti Moodle priminimo '%s' į kanalą %s: %s",
-                                    guild_str,
-                                    ev["summary"],
-                                    feed["channel_id"],
-                                    exc,
-                                )
-                                continue
-
-                        for t in triggered:
-                            await db.execute(
-                                """
-                                INSERT OR IGNORE INTO sent_notifications
-                                (feed_id, event_uid, threshold_days, deadline_ts)
-                                VALUES (?, ?, ?, ?)
-                                """,
-                                (feed["id"], ev["uid"], t, deadline_ts),
-                            )
-                        await db.commit()
-
-                    logger.debug(
-                        "[%s] Patikrintas šaltinis ID=%s '%s': iš viso įvykių=%d, būsimų=%d",
-                        guild_str,
-                        feed["id"],
-                        feed["name"],
-                        len(events),
-                        upcoming_in_feed,
+                    new_uid = next_ev["uid"] if next_ev else None
+                    new_deadline_ts = int(next_ev["deadline"].timestamp()) if next_ev else None
+                    event_changed = (
+                        feed["current_event_uid"] != new_uid
+                        or feed["current_deadline_ts"] != new_deadline_ts
                     )
 
-                logger.info(
-                    "Moodle šaltinių tikrinimas baigtas (išsiųsta naujų priminimų: %d)",
-                    sent_total,
-                )
+                    target_msg: discord.Message | None = None
+                    pinned_msg_id = feed["pinned_message_id"]
 
-    async def send_deadline_embed(
-        self,
-        channel: discord.abc.Messageable,
-        feed_name: str,
-        ev: dict,
-        threshold: int,
-        days_left: int,
-    ):
-        deadline_ts = int(ev["deadline"].timestamp())
-        color = discord.Color.red() if threshold <= 1 else discord.Color.orange()
+                    if pinned_msg_id is not None:
+                        try:
+                            target_msg = await channel.fetch_message(pinned_msg_id)
+                        except discord.NotFound:
+                            logger.warning(
+                                "[%s] Pripinninta Moodle žinutė %s nerasta kanale %s — bus sukurta ir pripinninta nauja",
+                                guild_str,
+                                pinned_msg_id,
+                                feed["channel_id"],
+                            )
+                            used_msg_ids.discard(pinned_msg_id)
+                            pinned_msg_id = None
+                        except Exception as exc:
+                            logger.error(
+                                "[%s] Klaida gaunant pripinnintą žinutę %s: %s",
+                                guild_str,
+                                pinned_msg_id,
+                                exc,
+                            )
+                            continue
 
-        embed = discord.Embed(
-            title=f"Artėjantis atsiskaitymas: {ev['summary']}",
-            color=color,
-            timestamp=datetime.now(LOCAL_TZ),
-        )
-        if ev["course"]:
-            embed.add_field(name="Modulis", value=ev["course"], inline=True)
-        embed.add_field(name="Šaltinis", value=feed_name, inline=True)
-        embed.add_field(
-            name="Terminas",
-            value=f"<t:{deadline_ts}:F> (<t:{deadline_ts}:R>)",
-            inline=False,
-        )
+                    if target_msg is None:
+                        target_msg = await self._adopt_existing_feed_message(channel, used_msg_ids)
+                        if target_msg is not None:
+                            logger.info(
+                                "[%s] Perimta esama boto žinutė %s kanale %s šaltiniui ID=%s",
+                                guild_str,
+                                target_msg.id,
+                                feed["channel_id"],
+                                feed["id"],
+                            )
 
-        if ev["description"]:
-            clean_desc = ev["description"][:400]
-            if len(ev["description"]) > 400:
-                clean_desc += "..."
-            embed.add_field(name="Aprašymas", value=clean_desc, inline=False)
+                    try:
+                        if target_msg is not None:
+                            await target_msg.edit(embed=embed)
+                            await self._pin_message_safely(
+                                channel, target_msg, guild_str, feed["id"]
+                            )
+                        else:
+                            target_msg = await channel.send(embed=embed)
+                            await self._pin_message_safely(
+                                channel, target_msg, guild_str, feed["id"]
+                            )
+                    except Exception as exc:
+                        logger.error(
+                            "[%s] Nepavyko atnaujinti/išsiųsti pripinnintos Moodle žinutės kanale %s: %s",
+                            guild_str,
+                            feed["channel_id"],
+                            exc,
+                        )
+                        continue
 
-        embed.set_footer(text=f"Priminimo riba: {threshold} d. (liko ~{days_left} d.)")
-        await channel.send(embed=embed)
+                    used_msg_ids.add(target_msg.id)
+
+                    await db.execute(
+                        """
+                        UPDATE feeds
+                        SET pinned_message_id = ?, current_event_uid = ?, current_deadline_ts = ?
+                        WHERE id = ?
+                        """,
+                        (target_msg.id, new_uid, new_deadline_ts, feed["id"]),
+                    )
+                    await db.commit()
+
+                    if event_changed:
+                        if next_ev:
+                            days_left_ceil = math.ceil(
+                                max(1.0, (next_ev["deadline"] - now).total_seconds()) / 86400
+                            )
+                            logger.info(
+                                "[%s] Pripinninta Moodle žinutė (msg=%s) atnaujinta į artimiausią įvykį: '%s' (modulis='%s', liko ~%d d., kanalas=%s)",
+                                guild_str,
+                                target_msg.id,
+                                next_ev["summary"],
+                                next_ev["course"] or "-",
+                                days_left_ceil,
+                                feed["channel_id"],
+                            )
+                        else:
+                            logger.info(
+                                "[%s] Pripinninta Moodle žinutė (msg=%s) atnaujinta: artėjančių įvykių nėra (kanalas=%s)",
+                                guild_str,
+                                target_msg.id,
+                                feed["channel_id"],
+                            )
+                    else:
+                        logger.debug(
+                            "[%s] Patikrintas šaltinis ID=%s '%s' (msg=%s): artimiausias įvykis nepasikeitė",
+                            guild_str,
+                            feed["id"],
+                            feed["name"],
+                            target_msg.id,
+                        )
+
+                logger.info("Moodle šaltinių tikrinimas baigtas")
 
 
 if __name__ == "__main__":
