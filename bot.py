@@ -675,6 +675,28 @@ def build_temp_workspace_view() -> discord.ui.View:
     return view
 
 
+def build_assessments_board_view(top3: list[dict]) -> discord.ui.View | None:
+    """Sukuria mygtukus 'N. Aprašymas' tiems TOP 3 atsiskaitymams, kurie turi aprašymą."""
+    view = discord.ui.View(timeout=None)
+    has_buttons = False
+
+    for idx, ev in enumerate(top3, start=1):
+        desc = (ev.get("description") or "").strip()
+        if not desc:
+            continue
+        view.add_item(
+            discord.ui.Button(
+                label=f"{idx}. Aprašymas",
+                emoji="📄",
+                style=discord.ButtonStyle.secondary,
+                custom_id=f"assessment_desc:{idx}",
+            )
+        )
+        has_buttons = True
+
+    return view if has_buttons else None
+
+
 def build_temp_workspace_embed(
     title: str,
     creator_mention: str,
@@ -3857,6 +3879,7 @@ class MoodleBot(commands.Bot):
         intents.voice_states = True
         super().__init__(command_prefix=commands.when_mentioned, intents=intents)
         self._cached_feed_events: dict[int, list[dict]] = {}
+        self._cached_board_top3: dict[tuple[int, int], list[dict]] = {}
 
     async def init_db(self):
         db_dir = os.path.dirname(DB_PATH)
@@ -4236,6 +4259,7 @@ class MoodleBot(commands.Bot):
 
             all_events.sort(key=lambda e: e["deadline"])
             top3 = all_events[:3]
+            self._cached_board_top3[(guild_id, channel_id)] = [dict(ev) for ev in top3]
 
             sorted_thresholds = sorted(thresholds, reverse=True)
             color = discord.Color.blue()
@@ -4293,10 +4317,11 @@ class MoodleBot(commands.Bot):
                         inline=True,
                     )
                     hash_parts.append(
-                        f"{ev['uid']}|{dl_ts}|{item_title}|{source_label}|{item_desc}"
+                        f"{ev['uid']}|{dl_ts}|{item_title}|{source_label}|{item_desc}|{int(bool(desc_short))}"
                     )
                 hash_basis = "||".join(hash_parts)
 
+            board_view = build_assessments_board_view(top3)
             embed.set_footer(
                 text=f"Iš viso artėjančių atsiskaitymų: {len(all_events)} • Atnaujinama kas {CHECK_INTERVAL} min."
             )
@@ -4323,13 +4348,13 @@ class MoodleBot(commands.Bot):
                 if msg_id:
                     try:
                         target_msg = await channel.fetch_message(msg_id)
-                        await target_msg.edit(embed=embed)
+                        await target_msg.edit(embed=embed, view=board_view)
                     except (discord.NotFound, discord.Forbidden, discord.HTTPException):
                         target_msg = None
 
                 if target_msg is None:
                     try:
-                        target_msg = await channel.send(embed=embed)
+                        target_msg = await channel.send(embed=embed, view=board_view)
                         try:
                             await target_msg.pin(reason="Bendra artėjančių atsiskaitymų lenta")
                         except Exception:
@@ -4641,6 +4666,68 @@ class MoodleBot(commands.Bot):
             return
 
         custom_id = interaction.data.get("custom_id")
+        if isinstance(custom_id, str) and custom_id.startswith("assessment_desc:"):
+            if not interaction.guild_id or not interaction.channel_id:
+                await interaction.response.send_message(
+                    "Šis veiksmas galimas tik serverio kanale.", ephemeral=True
+                )
+                return
+
+            idx_str = custom_id.split(":", 1)[1]
+            if not idx_str.isdigit():
+                return
+            target_idx = int(idx_str) - 1
+
+            await interaction.response.defer(ephemeral=True)
+
+            board_key = (interaction.guild_id, interaction.channel_id)
+            if board_key not in self._cached_board_top3:
+                try:
+                    await self.check_feeds()
+                except Exception:
+                    logger.exception("Klaida atkuriant atsiskaitymų podėlį po paspaudimo")
+
+            top3 = self._cached_board_top3.get(board_key, [])
+            if target_idx < 0 or target_idx >= len(top3):
+                await interaction.followup.send(
+                    "Šis atsiskaitymas jau nebeaktualus arba sąrašas pasikeitė.",
+                    ephemeral=True,
+                )
+                return
+
+            selected = top3[target_idx]
+            full_desc = (selected.get("description") or "").strip()
+            if not full_desc:
+                await interaction.followup.send(
+                    "Šis atsiskaitymas neturi papildomo aprašymo.",
+                    ephemeral=True,
+                )
+                return
+
+            dl_ts = int(selected["deadline"].timestamp())
+            source_label = (
+                selected.get("course") or selected.get("feed_name") or "Nenurodyta"
+            )[:256]
+
+            desc_embed = discord.Embed(
+                title=f"{target_idx + 1}. {selected['summary']}"[:256],
+                description=full_desc[:4000],
+                color=discord.Color.blurple(),
+            )
+            desc_embed.add_field(
+                name="Modulis / šaltinis",
+                value=source_label,
+                inline=True,
+            )
+            desc_embed.add_field(
+                name="Terminas",
+                value=f"<t:{dl_ts}:F> (<t:{dl_ts}:R>)",
+                inline=True,
+            )
+
+            await interaction.followup.send(embed=desc_embed, ephemeral=True)
+            return
+
         if custom_id not in ("add_temp_channel_targets", "close_temp_channels"):
             return
 
