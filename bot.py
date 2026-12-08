@@ -3870,6 +3870,86 @@ class ConfigGroup(app_commands.Group):
             ephemeral=True,
         )
 
+    @app_commands.command(
+        name="message",
+        description="Send a custom message through the bot",
+    )
+    @app_commands.describe(
+        text="Message text to send (use \\n for new lines)",
+        channel="Target text channel (defaults to the current channel)",
+    )
+    async def send_bot_message(
+        self,
+        interaction: discord.Interaction,
+        text: str,
+        channel: discord.TextChannel | None = None,
+    ):
+        if not interaction.guild:
+            await interaction.response.send_message(
+                "Ši komanda veikia tik Discord serveryje.", ephemeral=True
+            )
+            return
+
+        target_channel = channel or interaction.channel
+        if not isinstance(target_channel, discord.TextChannel):
+            await interaction.response.send_message(
+                "Šiame kanale negalima siųsti teksto žinučių.",
+                ephemeral=True,
+            )
+            return
+
+        formatted_text = text.replace("\\n", "\n")
+        if not formatted_text.strip():
+            await interaction.response.send_message(
+                "Žinutės tekstas negali būti tuščias.",
+                ephemeral=True,
+            )
+            return
+
+        await interaction.response.defer(ephemeral=True)
+
+        chunks: list[str] = []
+        remaining = formatted_text
+        while len(remaining) > 2000:
+            split_idx = remaining.rfind("\n", 0, 2000)
+            if split_idx <= 0:
+                split_idx = remaining.rfind(" ", 0, 2000)
+            if split_idx <= 0:
+                split_idx = 2000
+            chunks.append(remaining[:split_idx])
+            remaining = remaining[split_idx:].lstrip("\n")
+        if remaining:
+            chunks.append(remaining)
+
+        try:
+            for chunk in chunks:
+                await target_channel.send(chunk)
+        except discord.Forbidden:
+            await interaction.followup.send(
+                f"Botas neturi teisės siųsti žinučių į {target_channel.mention}.",
+                ephemeral=True,
+            )
+            return
+        except Exception as exc:
+            await interaction.followup.send(
+                f"Nepavyko išsiųsti žinutės: `{exc}`",
+                ephemeral=True,
+            )
+            return
+
+        logger.info(
+            "[%s] %s išsiuntė žinutę per botą į kanalą #%s (%s) (dalių: %d)",
+            fmt_guild(interaction.guild),
+            interaction.user,
+            target_channel.name,
+            target_channel.id,
+            len(chunks),
+        )
+        await interaction.followup.send(
+            f"Žinutė sėkmingai išsiųsta į {target_channel.mention}.",
+            ephemeral=True,
+        )
+
 
 class MoodleBot(commands.Bot):
     def __init__(self):
