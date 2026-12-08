@@ -152,15 +152,6 @@ def clean_ics_description(raw: str) -> str:
     return cleaned.strip()
 
 
-def format_hover_tooltip(description: str, max_len: int = 260) -> str:
-    """Paruošia vienos eilutės tekstą Discord nuorodos hover langeliui (tooltip)."""
-    single_line = re.sub(r"\s+", " ", description).strip()
-    single_line = single_line.replace('"', "'").replace("\u201c", "'").replace("\u201d", "'")
-    if len(single_line) > max_len:
-        single_line = single_line[: max_len - 3].rstrip() + "..."
-    return single_line
-
-
 def parse_days_list(raw: str) -> list[int]:
     """Iš teksto '7, 3, 1' grąžina surikiuotą unikalių dienų sąrašą [7, 3, 1]."""
     parts = [p.strip() for p in raw.split(",") if p.strip()]
@@ -2758,8 +2749,6 @@ class MoodleBot(commands.Bot):
 
     def build_moodle_board_embed(
         self,
-        guild_id: int,
-        channel_id: int,
         top_events: list[dict],
         thresholds: list[int],
         feed_count: int,
@@ -2801,23 +2790,25 @@ class MoodleBot(commands.Bot):
             timestamp=now,
         )
 
-        jump_base_url = f"[https://discord.com/channels/](https://discord.com/channels/){guild_id}/{channel_id}"
-
         for idx, ev in enumerate(top_events[:3], start=1):
             deadline_ts = int(ev["deadline"].timestamp())
-            module_label = ev["course"] or (ev["feed_name"] if feed_count > 1 else "")
-            prefix = f"[{module_label}] " if module_label else ""
-            field_title = f"{idx}. {prefix}{ev['summary']}"[:256]
-
-            value_lines = [f"Terminas: <t:{deadline_ts}:F> (<t:{deadline_ts}:R>)"]
-            if ev["description"]:
-                tooltip = format_hover_tooltip(ev["description"])
-                value_lines.append(f'[📄 Aprašymas]({jump_base_url} "{tooltip}")')
+            module_label = ev["course"] or ev["feed_name"] or "-"
+            field_title = f"{idx}. {ev['summary']}"[:256]
 
             embed.add_field(
                 name=field_title,
-                value="\n".join(value_lines),
+                value="\u200b",
                 inline=False,
+            )
+            embed.add_field(
+                name="Modulis / šaltinis",
+                value=module_label[:1024],
+                inline=True,
+            )
+            embed.add_field(
+                name="Terminas",
+                value=f"<t:{deadline_ts}:F> (<t:{deadline_ts}:R>)",
+                inline=True,
             )
 
         embed.set_footer(text=footer_text)
@@ -3008,8 +2999,6 @@ class MoodleBot(commands.Bot):
                     thresholds_sorted = sorted(all_thresholds, reverse=True)
 
                     embed = self.build_moodle_board_embed(
-                        guild_id=guild_id,
-                        channel_id=channel_id,
                         top_events=top_events,
                         thresholds=thresholds_sorted,
                         feed_count=len(ch_feeds),
@@ -3098,7 +3087,7 @@ class MoodleBot(commands.Bot):
                         f"{f_row['current_event_uid'] or ''}:{f_row['current_deadline_ts'] or ''}"
                         for f_row in ch_feeds[:1]
                     )
-                    # Saugome ar pasikeitė TOP 3 sąrašas palyginus su ankstesne būsena
+
                     prev_events_json = ""
                     async with db.execute(
                         """
