@@ -4295,15 +4295,11 @@ class MoodleBot(commands.Bot):
                         ev.get("course") or ev.get("feed_name") or "Nenurodyta"
                     )[:256]
                     item_title = f"{idx}. {ev['summary']}"[:256]
-
-                    desc_short = (ev.get("description") or "").strip()
-                    if len(desc_short) > 300:
-                        desc_short = desc_short[:297] + "..."
-                    item_desc = desc_short if desc_short else "\u200b"
+                    has_desc = bool((ev.get("description") or "").strip())
 
                     embed.add_field(
                         name=item_title,
-                        value=item_desc,
+                        value="\u200b",
                         inline=False,
                     )
                     embed.add_field(
@@ -4317,7 +4313,7 @@ class MoodleBot(commands.Bot):
                         inline=True,
                     )
                     hash_parts.append(
-                        f"{ev['uid']}|{dl_ts}|{item_title}|{source_label}|{item_desc}|{int(bool(desc_short))}"
+                        f"{ev['uid']}|{dl_ts}|{item_title}|{source_label}|{int(has_desc)}"
                     )
                 hash_basis = "||".join(hash_parts)
 
