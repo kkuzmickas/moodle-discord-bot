@@ -3346,8 +3346,15 @@ class MoodleBot(commands.Bot):
 
             # Saugios migracijos senesnėms DB versijoms
             migrations = [
+                "ALTER TABLE guild_config ADD COLUMN temp_timeout_minutes INTEGER NOT NULL DEFAULT 30",
+                "ALTER TABLE guild_config ADD COLUMN temp_category_id INTEGER",
                 "ALTER TABLE guild_config ADD COLUMN config_role_id INTEGER",
                 "ALTER TABLE guild_config ADD COLUMN custom_status TEXT",
+                "ALTER TABLE feeds ADD COLUMN pinned_message_id INTEGER",
+                "ALTER TABLE pinned_board_state ADD COLUMN message_id INTEGER",
+                "ALTER TABLE pinned_board_state ADD COLUMN content_hash TEXT",
+                "ALTER TABLE manual_assessments ADD COLUMN description TEXT",
+                "ALTER TABLE temp_channels ADD COLUMN empty_since INTEGER",
                 "ALTER TABLE temp_channels ADD COLUMN custom_timeout_minutes INTEGER",
                 "ALTER TABLE temp_channels ADD COLUMN welcome_message_id INTEGER",
                 "ALTER TABLE temp_channels ADD COLUMN creator_id INTEGER",
@@ -3360,6 +3367,38 @@ class MoodleBot(commands.Bot):
                     await db.execute(stmt)
                 except Exception:
                     pass
+
+            # Jei senesnė pinned_board_state lentelė turėjo pasenusią schemą, saugiai ją perkuriame
+            async with db.execute("PRAGMA table_info(pinned_board_state)") as cursor:
+                pbs_cols = {row[1]: row for row in await cursor.fetchall()}
+
+            expected_pbs = {"guild_id", "channel_id", "message_id", "content_hash"}
+            has_incompatible_notnull = any(
+                col_name not in expected_pbs and col_info[3] == 1 and col_info[4] is None
+                for col_name, col_info in pbs_cols.items()
+            )
+            if pbs_cols and (has_incompatible_notnull or "content_hash" not in pbs_cols):
+                await db.execute("ALTER TABLE pinned_board_state RENAME TO pinned_board_state_old")
+                await db.execute(
+                    """
+                    CREATE TABLE pinned_board_state (
+                        guild_id INTEGER NOT NULL,
+                        channel_id INTEGER NOT NULL,
+                        message_id INTEGER,
+                        content_hash TEXT,
+                        PRIMARY KEY (guild_id, channel_id)
+                    )
+                    """
+                )
+                if "message_id" in pbs_cols:
+                    await db.execute(
+                        """
+                        INSERT OR IGNORE INTO pinned_board_state (guild_id, channel_id, message_id)
+                        SELECT guild_id, channel_id, message_id FROM pinned_board_state_old
+                        """
+                    )
+                await db.execute("DROP TABLE pinned_board_state_old")
+                logger.info("Atlikta pinned_board_state lentelės migracija")
 
             await db.commit()
         logger.info("Duomenų bazė paruošta (%s)", DB_PATH)
@@ -3462,10 +3501,19 @@ class MoodleBot(commands.Bot):
             async with db.execute("SELECT DISTINCT guild_id FROM manual_assessments") as cursor:
                 manual_guilds = {r["guild_id"] for r in await cursor.fetchall()}
 
+            async with db.execute(
+                "SELECT DISTINCT guild_id, channel_id FROM pinned_board_state"
+            ) as cursor:
+                existing_boards = await cursor.fetchall()
+
         # Sugrupuojame šaltinius pagal (guild_id, channel_id)
         channel_feeds: dict[tuple[int, int], list[aiosqlite.Row]] = {}
         for f in feeds:
             channel_feeds.setdefault((f["guild_id"], f["channel_id"]), []).append(f)
+
+        # Užtikriname, kad ir jau sukurtos lentos be feedų atsinaujintų (pvz. kai nelieka įrašų)
+        for b in existing_boards:
+            channel_feeds.setdefault((b["guild_id"], b["channel_id"]), [])
 
         # Jei serveryje yra tik rankinių atsiskaitymų be feedų, pridedame jų kanalą
         if manual_guilds:
@@ -4042,7 +4090,10 @@ class MoodleBot(commands.Bot):
 
     @tasks.loop(minutes=CHECK_INTERVAL)
     async def feed_check_loop(self):
-        await self.check_feeds()
+        try:
+            await self.check_feeds()
+        except Exception:
+            logger.exception("Klaida tikrinant Moodle atsiskaitymų lentas (feed_check_loop)")
 
     @feed_check_loop.before_loop
     async def before_feed_check_loop(self):
@@ -4050,7 +4101,10 @@ class MoodleBot(commands.Bot):
 
     @tasks.loop(minutes=1)
     async def schedule_check_loop(self):
-        await self.check_personal_schedules()
+        try:
+            await self.check_personal_schedules()
+        except Exception:
+            logger.exception("Klaida tikrinant asmeninius tvarkaraščius (schedule_check_loop)")
 
     @schedule_check_loop.before_loop
     async def before_schedule_check_loop(self):
@@ -4058,63 +4112,66 @@ class MoodleBot(commands.Bot):
 
     @tasks.loop(minutes=1)
     async def temp_channels_loop(self):
-        now_ts = int(datetime.now(LOCAL_TZ).timestamp())
-        async with aiosqlite.connect(DB_PATH) as db:
-            db.row_factory = aiosqlite.Row
-            async with db.execute(
-                """
-                SELECT tc.*, COALESCE(tc.custom_timeout_minutes, gc.temp_timeout_minutes, ?) AS timeout_min
-                FROM temp_channels tc
-                LEFT JOIN guild_config gc ON tc.guild_id = gc.guild_id
-                """,
-                (DEFAULT_TEMP_TIMEOUT_MIN,),
-            ) as cursor:
-                rows = await cursor.fetchall()
+        try:
+            now_ts = int(datetime.now(LOCAL_TZ).timestamp())
+            async with aiosqlite.connect(DB_PATH) as db:
+                db.row_factory = aiosqlite.Row
+                async with db.execute(
+                    """
+                    SELECT tc.*, COALESCE(tc.custom_timeout_minutes, gc.temp_timeout_minutes, ?) AS timeout_min
+                    FROM temp_channels tc
+                    LEFT JOIN guild_config gc ON tc.guild_id = gc.guild_id
+                    """,
+                    (DEFAULT_TEMP_TIMEOUT_MIN,),
+                ) as cursor:
+                    rows = await cursor.fetchall()
 
-        for row in rows:
-            guild = self.get_guild(row["guild_id"])
-            if guild is None:
-                continue
+            for row in rows:
+                guild = self.get_guild(row["guild_id"])
+                if guild is None:
+                    continue
 
-            vc = guild.get_channel(row["voice_channel_id"])
-            tc = guild.get_channel(row["text_channel_id"])
+                vc = guild.get_channel(row["voice_channel_id"])
+                tc = guild.get_channel(row["text_channel_id"])
 
-            if vc is None and tc is None:
-                async with aiosqlite.connect(DB_PATH) as db:
-                    await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
-                    await db.commit()
-                continue
+                if vc is None and tc is None:
+                    async with aiosqlite.connect(DB_PATH) as db:
+                        await db.execute("DELETE FROM temp_channels WHERE id = ?", (row["id"],))
+                        await db.commit()
+                    continue
 
-            has_humans = isinstance(vc, discord.VoiceChannel) and any(
-                not m.bot for m in vc.members
-            )
-            if has_humans:
-                if row["empty_since"] is not None:
+                has_humans = isinstance(vc, discord.VoiceChannel) and any(
+                    not m.bot for m in vc.members
+                )
+                if has_humans:
+                    if row["empty_since"] is not None:
+                        async with aiosqlite.connect(DB_PATH) as db:
+                            await db.execute(
+                                "UPDATE temp_channels SET empty_since = NULL WHERE id = ?",
+                                (row["id"],),
+                            )
+                            await db.commit()
+                    continue
+
+                empty_since = row["empty_since"]
+                if empty_since is None:
                     async with aiosqlite.connect(DB_PATH) as db:
                         await db.execute(
-                            "UPDATE temp_channels SET empty_since = NULL WHERE id = ?",
-                            (row["id"],),
+                            "UPDATE temp_channels SET empty_since = ? WHERE id = ?",
+                            (now_ts, row["id"]),
                         )
                         await db.commit()
-                continue
+                    continue
 
-            empty_since = row["empty_since"]
-            if empty_since is None:
-                async with aiosqlite.connect(DB_PATH) as db:
-                    await db.execute(
-                        "UPDATE temp_channels SET empty_since = ? WHERE id = ?",
-                        (now_ts, row["id"]),
+                timeout_sec = int(row["timeout_min"]) * 60
+                if now_ts - empty_since >= timeout_sec:
+                    await self.delete_temp_pair(
+                        guild,
+                        row,
+                        reason=f"Automatinis ištrynimas po {format_duration_lt(row['timeout_min'])} neaktyvumo",
                     )
-                    await db.commit()
-                continue
-
-            timeout_sec = int(row["timeout_min"]) * 60
-            if now_ts - empty_since >= timeout_sec:
-                await self.delete_temp_pair(
-                    guild,
-                    row,
-                    reason=f"Automatinis ištrynimas po {format_duration_lt(row['timeout_min'])} neaktyvumo",
-                )
+        except Exception:
+            logger.exception("Klaida tikrinant laikinus kanalus (temp_channels_loop)")
 
     @temp_channels_loop.before_loop
     async def before_temp_channels_loop(self):
